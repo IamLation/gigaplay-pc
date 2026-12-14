@@ -6,6 +6,7 @@ mod api;
 mod app;
 mod art;
 mod awake;
+mod chrome;
 mod closer;
 mod demand;
 mod driver;
@@ -76,6 +77,7 @@ fn main() {
             Ok(())
         }
         "steam-game" => steam::launch(&args[1..]),
+        "open-app" => chrome::open(&args[1..]),
         "uninstall" => install::uninstall(&ui::Progress::headless()),
         "version" => {
             println!("{VERSION}");

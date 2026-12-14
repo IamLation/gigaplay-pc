@@ -293,6 +293,40 @@ fn xbox_app(game: &xbox::XboxGame, name: &str) -> Value {
     })
 }
 
+/// A site the car opens (chrome.rs): Chrome of its own on that address, running while the car
+/// watches; End closes it (Sunshine ends the command, and Chrome ends with it).
+fn site_app(name: &str, url: &str) -> Value {
+    json!({
+        "name": name,
+        "cmd": format!("{} open-app \"{url}\"", this_program()),
+        "auto-detach": true,
+        "wait-all": true,
+        "index": -1,
+    })
+}
+
+/// The address of a site this program added, from its app.
+fn site_of(app: &Value) -> Option<&str> {
+    let cmd = app.get("cmd")?.as_str()?;
+    let (exe, url) = cmd.rsplit_once(" open-app ")?;
+    exe.to_lowercase().contains("gigaplay-pc.exe").then(|| url.trim().trim_matches('"'))
+}
+
+/// Puts a site the car asked for among Sunshine's apps (once: the same address again is the same
+/// app) and answers the name the car starts it by.
+pub async fn add_site(state: &State, name: &str, url: &str) -> Result<String> {
+    if state.sunshine_user.is_none() {
+        anyhow::bail!("Sunshine here wasn't set up by Gigaplay");
+    }
+    let apps = sunshine_apps(state).await.context("read Sunshine's apps")?;
+    if let Some(app) = apps.iter().find(|a| site_of(a) == Some(url)) {
+        return Ok(app.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+    }
+    let name = free_name(&apps, name, "Gigaplay", None);
+    save(state, &site_app(&name, url)).await?;
+    Ok(name)
+}
+
 fn steam_launch(id: u32) -> String {
     format!("{} steam-game {id}", this_program())
 }
@@ -525,7 +559,9 @@ pub async fn list(state: &State) -> Result<Vec<Game>> {
             let steam = steam_named.get(title).and_then(|id| found.steam.iter().find(|(g, _)| g.id == *id));
             let epic = found.epic.iter().find(|e| e.name == title || format!("{} (Epic)", e.name) == title);
             let xbox = found.xbox.iter().find(|g| g.name == title || format!("{} (Xbox)", g.name) == title);
+            let site = apps.iter().any(|a| a.get("name").and_then(Value::as_str) == Some(title) && site_of(a).is_some());
             let (label, kind, art) = match (title, steam, epic, xbox) {
+                _ if site => (title.to_string(), "app", None),
                 ("Steam Big Picture", ..) => ("Steam".to_string(), "steam", None),
                 ("Desktop", ..) => ("Desktop".to_string(), "desktop", None),
                 (_, Some((g, info)), ..) => {
@@ -554,6 +590,16 @@ pub async fn list(state: &State) -> Result<Vec<Game>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sites() {
+        let made = site_app("Netflix", "https://www.netflix.com/browse");
+        assert!(made["cmd"].as_str().unwrap().ends_with(r#" open-app "https://www.netflix.com/browse""#));
+        assert!(!ours(&made), "the games' tidying never touches it");
+        let installed = json!({ "cmd": r#""C:\Program Files\Gigaplay\gigaplay-pc.exe" open-app "https://www.netflix.com/browse""# });
+        assert_eq!(site_of(&installed), Some("https://www.netflix.com/browse"));
+        assert_eq!(site_of(&json!({ "cmd": "other.exe open-app x" })), None, "not ours");
+    }
 
     #[test]
     fn kept_list() {

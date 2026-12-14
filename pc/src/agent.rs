@@ -128,6 +128,15 @@ enum FromServer {
         #[serde(default)]
         r: Option<String>,
     },
+    #[serde(rename = "app")]
+    App {
+        #[serde(default)]
+        r: Option<String>,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        url: String,
+    },
     #[serde(other)]
     Other,
 }
@@ -328,6 +337,26 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
                 if kept.is_none() {
                     let _ = out.send(Message::text(reply.to_string()));
                 }
+            });
+        }
+        FromServer::App { r, name, url } => {
+            let (state, out) = (state.clone(), out.clone());
+            tokio::spawn(async move {
+                // The car starts it next: Sunshine stays a while.
+                let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
+                if let Err(err) = &held {
+                    warn!("Sunshine for the car's app: {err:#}");
+                }
+                let named = name.trim();
+                let reply = if named.is_empty() || named.len() > 40 || named.contains(['"', '\\']) || !url.starts_with("https://") || url.contains(['"', ' ']) {
+                    json!({ "t": "app", "r": r, "error": "That app can't be opened here." })
+                } else {
+                    match games::add_site(&state, named, &url).await {
+                        Ok(app) => json!({ "t": "app", "r": r, "app": app }),
+                        Err(err) => json!({ "t": "app", "r": r, "error": format!("{err:#}") }),
+                    }
+                };
+                let _ = out.send(Message::text(reply.to_string()));
             });
         }
         FromServer::Other => {}
