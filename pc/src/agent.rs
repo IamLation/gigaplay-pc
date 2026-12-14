@@ -27,6 +27,21 @@ static SET_UP: AtomicBool = AtomicBool::new(false);
 
 static OUT: std::sync::Mutex<Option<UnboundedSender<Message>>> = std::sync::Mutex::new(None);
 
+/// Unlink all cars (the tray), waiting for the media server's answer.
+static UNLINKING: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<u64>>> = std::sync::Mutex::new(None);
+
+/// Ends every car's link to this PC: each needs a new code to connect again. → how many cars
+pub async fn unlink_all() -> Result<u64> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    if let Ok(mut waiting) = UNLINKING.lock() {
+        *waiting = Some(answer);
+    }
+    anyhow::ensure!(online() && tell_server(&json!({ "t": "unlink_all", "r": "unlink" })), "this PC isn't connected to Gigaplay right now");
+    let cars = tokio::time::timeout(Duration::from_secs(10), answered).await.context("Gigaplay didn't answer")?.context("Gigaplay didn't answer")?;
+    info!(cars, "unlinked every car");
+    Ok(cars)
+}
+
 pub fn tell_server(message: &Value) -> bool {
     let Ok(out) = OUT.lock() else { return false };
     out.as_ref().is_some_and(|out| out.send(Message::text(message.to_string())).is_ok())
@@ -92,6 +107,12 @@ enum FromServer {
     },
     #[serde(rename = "update")]
     Update(UpdateInfo),
+    /// The answer to unlink_all: how many cars' links ended.
+    #[serde(rename = "unlinked")]
+    Unlinked {
+        #[serde(default)]
+        cars: u64,
+    },
     #[serde(rename = "probe")]
     Probe {
         #[serde(default)]
@@ -251,6 +272,11 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
     match message {
         FromServer::Ok { update: Some(info) } | FromServer::Update(info) => offer_update(state, info),
         FromServer::Ok { update: None } => {}
+        FromServer::Unlinked { cars } => {
+            if let Some(answer) = UNLINKING.lock().ok().and_then(|mut waiting| waiting.take()) {
+                let _ = answer.send(cars);
+            }
+        }
         FromServer::Start(params) => {
             info!(session = %params.s, w = params.w, h = params.h, fps = params.fps, kbps = params.kbps, "the car pressed Play");
             session::start(params, state.clone());
@@ -312,6 +338,10 @@ fn offer_update(state: &State, info: UpdateInfo) {
     if info.v == VERSION {
         return;
     }
+    if !update::automatic() {
+        update::wait_for_yes(info);
+        return;
+    }
     if session::active() || session::lingering() {
         info!(version = %info.v, "update waiting until the stream ends (or the game the car left is closed)");
         let state = state.clone();
@@ -333,9 +363,8 @@ fn offer_update(state: &State, info: UpdateInfo) {
         warn!(offered = %info.v, running = VERSION, "already switched to this version and it didn't take; not trying again for a while");
         return;
     }
-    let server = state.server();
     tokio::spawn(async move {
-        if let Err(err) = update::apply(&server, &info).await {
+        if let Err(err) = update::apply(&info).await {
             warn!("update to {} failed: {err:#}", info.v);
         }
     });

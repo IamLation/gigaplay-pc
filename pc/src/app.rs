@@ -222,6 +222,7 @@ impl Link {
                 crate::tray::tip(view.tip);
                 crate::tray::show_off(matches!(&now, Seen::Answer(s) if s.off));
                 crate::tray::show_awake(matches!(&now, Seen::Answer(s) if s.awake));
+                crate::tray::show_updates(!matches!(&now, Seen::Answer(s) if !s.auto_update));
                 if let Seen::Answer(s) = &now {
                     // Updated on disk: restart as the new program once closed. Only if the file changed, or a
                     // service of another version would restart it for ever.

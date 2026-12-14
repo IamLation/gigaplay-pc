@@ -94,6 +94,27 @@ pub fn show_window() {
     }
 }
 
+/// Unlink all cars, from the tray: asked first, then said what happened.
+fn unlink_all_cars() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
+    let title = crate::win::wide("Gigaplay for PC");
+    let question = crate::win::wide("Unlink every car linked to this PC?\n\nEach one needs a new code from this PC to connect again.");
+    let sure = unsafe { MessageBoxW(std::ptr::null_mut(), question.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) };
+    if sure != IDYES {
+        return;
+    }
+    let said = match crate::local::ask(crate::local::Ask::UnlinkAll) {
+        Ok(status) => match (status.unlinked, status.error) {
+            (Some(0), _) => "No cars were linked to this PC.".to_string(),
+            (Some(1), _) => "1 car unlinked. It needs a new code to connect again.".to_string(),
+            (Some(n), _) => format!("{n} cars unlinked. Each needs a new code to connect again."),
+            (None, _) => "Couldn’t reach Gigaplay. Check this PC’s internet and try again.".to_string(),
+        },
+        Err(_) => "Gigaplay’s service isn’t running. Open Gigaplay and try again.".to_string(),
+    };
+    message("Gigaplay for PC", &said);
+}
+
 pub fn message(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
 
@@ -277,6 +298,11 @@ fn run_tray(open: Option<bool>) -> Result<()> {
             Event::On => icon.ask(Ask::On),
             Event::KeepAwake => icon.ask(Ask::AwakeOn),
             Event::LetSleep => icon.ask(Ask::AwakeOff),
+            Event::UpdatesOn => icon.ask(Ask::UpdatesOn),
+            Event::UpdatesOff => icon.ask(Ask::UpdatesOff),
+            Event::UnlinkAll => {
+                std::thread::spawn(unlink_all_cars);
+            }
             Event::Quit | Event::Leave => {
                 if event == Event::Quit {
                     let _ = crate::local::ask(Ask::Off);

@@ -31,6 +31,10 @@ pub enum Ask {
     AwakeOff,
     /// This PC's link code, which the service asks the server for: the window can't read link.json.
     Code,
+    UpdatesOn,
+    UpdatesOff,
+    /// Ends every car's link to this PC (the media server's unlink_all).
+    UnlinkAll,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,10 +91,20 @@ pub struct Status {
     pub on_demand: bool,
     #[serde(default)]
     pub own_sid: bool,
+    /// "Install updates automatically" (a service from before it always did).
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+    /// How many cars Unlink all cars unlinked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlinked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn status() -> Status {
@@ -107,6 +121,8 @@ fn status() -> Status {
         awake: crate::awake::wanted(),
         on_demand: crate::demand::controlled(),
         own_sid: winsvc::runs_with_own_sid(),
+        auto_update: crate::update::automatic(),
+        unlinked: None,
         code: None,
         error: None,
     }
@@ -155,6 +171,14 @@ async fn answer(line: &str) -> Status {
             };
         }
         Ask::Status => {}
+        Ask::UpdatesOn | Ask::UpdatesOff => crate::update::set_automatic(ask == Ask::UpdatesOn),
+        Ask::UnlinkAll => {
+            info!("asked from this PC's Gigaplay window: unlink all cars");
+            return match agent::unlink_all().await {
+                Ok(cars) => Status { unlinked: Some(cars), ..status() },
+                Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
+            };
+        }
         Ask::AwakeOn | Ask::AwakeOff => crate::awake::set(ask == Ask::AwakeOn),
         Ask::End | Ask::Off | Ask::On => {
             info!(?ask, "asked from this PC's Gigaplay window");

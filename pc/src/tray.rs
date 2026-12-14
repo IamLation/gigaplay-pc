@@ -27,6 +27,9 @@ pub enum Event {
     On,
     KeepAwake,
     LetSleep,
+    UpdatesOn,
+    UpdatesOff,
+    UnlinkAll,
     Quit,
     Leave,
 }
@@ -43,6 +46,7 @@ const ICON_ID: u32 = 1;
 static WINDOW: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 static OFF: AtomicBool = AtomicBool::new(false);
 static AWAKE: AtomicBool = AtomicBool::new(false);
+static UPDATES: AtomicBool = AtomicBool::new(true);
 static TIP: Mutex<String> = Mutex::new(String::new());
 type Handler<T> = Box<dyn Fn(T) + Send>;
 
@@ -110,16 +114,25 @@ pub fn show_awake(awake: bool) {
     AWAKE.store(awake, Ordering::SeqCst);
 }
 
+pub fn show_updates(automatic: bool) {
+    UPDATES.store(automatic, Ordering::SeqCst);
+}
+
 const OPEN_ID: usize = 1;
 const SWITCH_ID: usize = 2;
 const QUIT_ID: usize = 3;
 const AWAKE_ID: usize = 4;
+const UPDATES_ID: usize = 5;
+const UNLINK_ID: usize = 6;
 
-fn items(off: bool, awake: bool) -> [(usize, &'static str, bool); 5] {
+fn items(off: bool, awake: bool, updates: bool) -> [(usize, &'static str, bool); 8] {
     [
         (OPEN_ID, "Open Gigaplay", false),
         (SWITCH_ID, if off { "Turn on" } else { "Turn off" }, false),
         (AWAKE_ID, "Keep awake", awake),
+        (UPDATES_ID, "Install updates automatically", updates),
+        (0, "", false),
+        (UNLINK_ID, "Unlink all cars…", false),
         (0, "", false),
         (QUIT_ID, "Quit (turns Gigaplay off)", false),
     ]
@@ -128,9 +141,10 @@ fn items(off: bool, awake: bool) -> [(usize, &'static str, bool); 5] {
 fn menu(window: HWND) {
     let off = OFF.load(Ordering::SeqCst);
     let awake = AWAKE.load(Ordering::SeqCst);
+    let updates = UPDATES.load(Ordering::SeqCst);
     unsafe {
         let menu = CreatePopupMenu();
-        for (id, words, ticked) in items(off, awake) {
+        for (id, words, ticked) in items(off, awake, updates) {
             if id == 0 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             } else {
@@ -148,6 +162,8 @@ fn menu(window: HWND) {
             OPEN_ID => chosen(Event::Open),
             SWITCH_ID => chosen(if off { Event::On } else { Event::Off }),
             AWAKE_ID => chosen(if awake { Event::LetSleep } else { Event::KeepAwake }),
+            UPDATES_ID => chosen(if updates { Event::UpdatesOff } else { Event::UpdatesOn }),
+            UNLINK_ID => chosen(Event::UnlinkAll),
             QUIT_ID => chosen(Event::Quit),
             _ => {}
         }
@@ -303,8 +319,21 @@ mod tests {
 
     #[test]
     fn keep_awake_is_ticked_in_the_menu_as_the_service_says() {
-        let words = |off, awake| items(off, awake).iter().map(|(_, w, t)| format!("{w}{}", if *t { " (ticked)" } else { "" })).collect::<Vec<_>>();
-        assert_eq!(words(false, true), ["Open Gigaplay", "Turn off", "Keep awake (ticked)", "", "Quit (turns Gigaplay off)"]);
-        assert_eq!(words(true, false)[1..3], ["Turn on".to_string(), "Keep awake".to_string()]);
+        let words =
+            |off, awake, updates| items(off, awake, updates).iter().map(|(_, w, t)| format!("{w}{}", if *t { " (ticked)" } else { "" })).collect::<Vec<_>>();
+        assert_eq!(
+            words(false, true, true),
+            [
+                "Open Gigaplay",
+                "Turn off",
+                "Keep awake (ticked)",
+                "Install updates automatically (ticked)",
+                "",
+                "Unlink all cars…",
+                "",
+                "Quit (turns Gigaplay off)"
+            ]
+        );
+        assert_eq!(words(true, false, false)[1..4], ["Turn on".to_string(), "Keep awake".to_string(), "Install updates automatically".to_string()]);
     }
 }
