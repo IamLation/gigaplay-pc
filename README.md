@@ -13,7 +13,7 @@ cd pc
 GIGAPLAY_VERSION=0.0.0-dev cargo build --release --locked --target x86_64-pc-windows-gnu
 ```
 
-The installer is built by the [build workflow](.github/workflows/build.yml) when a version tag like `v0.2.44` is pushed.
+Pushing a version tag like `v0.2.45` builds the installer and publishes it under [Releases](https://github.com/IamLation/gigaplay-pc/releases).
 
 ## License
 
