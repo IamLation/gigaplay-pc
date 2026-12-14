@@ -1,0 +1,70 @@
+[package]
+name = "gigaplay-pc"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Gigaplay for PC: streams this PC's games to Gigaplay in the car, through Sunshine"
+
+[dependencies]
+moonlight-common = { git = "https://github.com/MrCreativ3001/moonlight-common-rust.git", rev = "a972937b2e84b21a6a390873930e3afe4cfa767d", default-features = false, features = [
+    "tokio",
+    "tokio-hyper",
+    "rustcrypto",
+    "stream-proto",
+] }
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+pem = "3"
+sha2 = "0.10"
+rand = "0.9"
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+miniz_oxide = "0.8"
+
+windows-service = "0.8"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_Registry",
+    "Win32_System_Services",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Controls",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Power",
+] }
+
+[features]
+# GigaplaySetup.exe: the program with Sunshine and the controller driver inside, from GIGAPLAY_PAYLOAD.
+bundle = []
+
+[profile.release]
+lto = "thin"
+strip = true

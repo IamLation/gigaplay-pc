@@ -1,0 +1,25 @@
+Gigaplay for PC
+===============
+
+Copyright (C) 2026 Lation Labs LLC
+
+gigaplay-pc.exe and GigaplaySetup.exe are free software: you can redistribute them and/or
+modify them under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any later version
+(LICENSE.txt). They come with ABSOLUTELY NO WARRANTY.
+
+The source of each release is at https://github.com/IamLation/gigaplay-pc, under the tag of
+its version.
+
+Built into the program: moonlight-common-rust by MrCreativ3001 (GPL-3.0-or-later), the
+other Rust crates listed below, the Rust standard library, the MinGW-w64 runtime, and the
+typefaces Inter and JetBrains Mono (SIL Open Font License 1.1). Its latency measure and
+video gate (pc/src/latency.rs, pc/src/session.rs) are based on moonlight-web-stream by
+MrCreativ3001 (GPL-3.0-or-later).
+
+Installed alongside it, unmodified, each under its own license:
+
+- Sunshine {sunshine} by LizardByte (GPL-3.0), the streaming engine.
+  Source: https://github.com/LizardByte/Sunshine/tree/{sunshine}
+- ViGEmBus {vigem} by Nefarius Software Solutions (BSD-3-Clause), the controller driver.
+  Source: https://github.com/nefarius/ViGEmBus/tree/{vigem}

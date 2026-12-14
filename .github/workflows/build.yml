@@ -1,0 +1,122 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pc:
+    name: Gigaplay for PC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - name: Version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v=0.0.0-dev; fi
+          echo "GIGAPLAY_VERSION=$v" >> "$GITHUB_ENV"
+
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+
+      - uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache-workspaces: pc
+
+      - name: Format
+        working-directory: pc
+        run: cargo fmt --check
+
+      - name: Build
+        working-directory: pc
+        run: cargo build --release --locked --target x86_64-pc-windows-gnu
+
+      - name: Clippy
+        working-directory: pc
+        run: cargo clippy --release --locked --target x86_64-pc-windows-gnu --all-targets
+
+      - name: Notices
+        run: node scripts/notices.js --check
+
+      - name: Unit tests (built here, run on Windows below)
+        working-directory: pc
+        run: |
+          set -euo pipefail
+          exe=$(cargo test --release --locked --no-run --target x86_64-pc-windows-gnu --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' | head -1)
+          test -n "$exe"
+          mkdir -p ../out/checks
+          cp "$exe" ../out/checks/gigaplay-pc-tests.exe
+          cp tests/close-games.ps1 target/x86_64-pc-windows-gnu/release/gigaplay-pc.exe ../out/checks/
+
+      - name: Installer
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          stage=out/stage
+          mkdir -p "$stage"
+          cp pc/target/x86_64-pc-windows-gnu/release/gigaplay-pc.exe "$stage/"
+          fetch() {
+            curl -fsSL "$(jq -r ".$1.url" installer/payload.json)" -o "$stage/$2"
+            echo "$(jq -r ".$1.sha256" installer/payload.json)  $stage/$2" | sha256sum -c -
+          }
+          fetch sunshine Sunshine.msi
+          fetch vigem ViGEmBus_Setup.exe
+          (cd pc && GIGAPLAY_PAYLOAD="$PWD/../$stage" cargo build --release --locked --target x86_64-pc-windows-gnu --features bundle)
+          cp pc/target/x86_64-pc-windows-gnu/release/gigaplay-pc.exe out/GigaplaySetup.exe
+          cp "$stage/gigaplay-pc.exe" out/
+          cp pc/Cargo.lock out/
+          echo "$GIGAPLAY_VERSION" > out/VERSION
+          (cd out && sha256sum gigaplay-pc.exe GigaplaySetup.exe > SHA256SUMS && cat SHA256SUMS)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: gigaplay-pc
+          path: |
+            out/gigaplay-pc.exe
+            out/GigaplaySetup.exe
+            out/SHA256SUMS
+            out/VERSION
+            out/Cargo.lock
+          retention-days: 14
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: checks
+          path: out/checks
+          retention-days: 3
+
+  windows:
+    name: Tests on Windows
+    needs: pc
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: checks
+          path: checks
+
+      - name: Unit tests
+        shell: pwsh
+        run: |
+          & ./checks/gigaplay-pc-tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: close-games with fake games
+        shell: pwsh
+        run: ./checks/close-games.ps1 -Exe (Join-Path $PWD 'checks/gigaplay-pc.exe')

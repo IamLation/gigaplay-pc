@@ -1,0 +1,1392 @@
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    pin::{Pin, pin},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use moonlight_common::{
+    AppId,
+    crypto::rustcrypto::RustCryptoBackend,
+    stream::{
+        AesIv, AesKey, EncryptionFlags, MoonlightStreamSettings, StreamingConfig,
+        audio::AudioConfig,
+        control::{ActiveGamepads, ControllerButtons, ControllerCapabilities, ControllerType, MouseButton, MouseButtonAction},
+        proto::{
+            MoonlightStreamSetup,
+            audio::AudioStreamEvent,
+            control::{input_batcher::ClientInputEvent, packet::ControlPacket},
+            video::VideoStreamEvent,
+        },
+        tokio::{MoonlightStream, MoonlightStreamEvent},
+        video::{ColorRange, ColorSpace, ServerFrameType, VideoCapabilities, VideoFormats},
+    },
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    select,
+    sync::{mpsc::UnboundedSender, watch},
+    time::{Instant, interval},
+};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+use tracing::{debug, info, warn};
+
+use crate::{
+    agent::ws_url,
+    closer, keys,
+    latency::{Backlog, Latency},
+    local::Stream,
+    state::{self, State},
+    sunshine,
+};
+
+// The data connection to the car (through the media server). Binary, first byte the kind:
+// PC to car:  1 video [1][keyframe: 1 or 0][timestamp µs, u32 BE, wraps every 71.6 min][H.264 or
+//             HEVC Annex B frame]; 2 audio [2][Opus packet]; 4 ping [4][8 bytes], which the car
+//             echoes as 5.
+// car to PC:  3 pad [3][index][buttons u32 LE, bit n = Gamepad button n][left trigger u8]
+//             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 mouse.
+// Text (JSON), PC to car: ready, rtt, end {reason}, closing, quality {kbps, seamless?},
+//             switch {kbps} (the next frame is the new stream's keyframe).
+// car to PC:  idr, stop {quit}, close_game, pads, osk; from a phone: type {back, s}, keys {vk}.
+const VIDEO: u8 = 1;
+const AUDIO: u8 = 2;
+const PAD: u8 = 3;
+const PING: u8 = 4;
+const PONG: u8 = 5;
+const MOUSE_TO: u8 = 6;
+const MOUSE_BUTTON: u8 = 7;
+const MOUSE_SCROLL: u8 = 8;
+
+const CAUGHT_UP: Duration = Duration::from_millis(80);
+const KEYFRAME_EVERY: Duration = Duration::from_millis(250);
+const REBASE_AFTER: Duration = Duration::from_millis(500);
+const KEYFRAME_GRACE: Duration = Duration::from_millis(300);
+
+const BUTTONS: [(u32, ControllerButtons); 16] = [
+    (0, ControllerButtons::A),
+    (1, ControllerButtons::B),
+    (2, ControllerButtons::X),
+    (3, ControllerButtons::Y),
+    (4, ControllerButtons::LB),
+    (5, ControllerButtons::RB),
+    (8, ControllerButtons::BACK),
+    (9, ControllerButtons::PLAY),
+    (10, ControllerButtons::LS_CLK),
+    (11, ControllerButtons::RS_CLK),
+    (12, ControllerButtons::UP),
+    (13, ControllerButtons::DOWN),
+    (14, ControllerButtons::LEFT),
+    (15, ControllerButtons::RIGHT),
+    (16, ControllerButtons::SPECIAL),
+    (17, ControllerButtons::TOUCHPAD),
+];
+
+#[derive(Deserialize, Clone)]
+pub struct StartParams {
+    pub s: String,
+    pub w: u32,
+    pub h: u32,
+    #[serde(default = "default_fps")]
+    pub fps: u32,
+    #[serde(default = "default_kbps")]
+    pub kbps: u32,
+    #[serde(default)]
+    pub max: Option<u32>,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub hevc: bool,
+}
+
+/// Bitrates (kbps) the stream drops to when the car can't keep up; it goes back to the car's
+/// `max` once calm. A change opens a second stream and switches at its keyframe (`Switch`).
+const LADDER: [u32; 8] = [30_000, 20_000, 15_000, 10_000, 7_000, 5_000, 3_500, 2_500];
+/// Three holds within this window, or one this long, step one rung down.
+const HOLD_WINDOW: Duration = Duration::from_secs(30);
+const HOLDS_TO_STEP: usize = 3;
+const LONG_HOLD: Duration = Duration::from_secs(2);
+/// After a change, this long before the next step down.
+const SETTLE: Duration = Duration::from_secs(4);
+/// Calm this long, then straight back to max; if max fails within UP_TRIAL, back to what
+/// worked, and twice as long before the next try.
+const UP_AFTER: Duration = Duration::from_secs(20);
+const UP_AFTER_MAX: Duration = Duration::from_secs(5 * 60);
+const UP_TRIAL: Duration = Duration::from_secs(30);
+/// One late answer is jitter, not a backlog.
+const CONGESTED_FOR: Duration = Duration::from_secs(1);
+
+struct Adapt {
+    kbps: u32,
+    max: u32,
+    holds: VecDeque<Instant>,
+    changed_at: Instant,
+    calm_since: Instant,
+    up_after: Duration,
+    trial: Option<(Instant, u32)>,
+}
+
+impl Adapt {
+    fn new(start: u32, max: u32) -> Self {
+        let lowest = LADDER[LADDER.len() - 1];
+        let max = max.max(lowest);
+        let now = Instant::now();
+        Self { kbps: start.clamp(lowest, max), max, holds: Default::default(), changed_at: now, calm_since: now, up_after: UP_AFTER, trial: None }
+    }
+
+    fn trial_failed(&mut self, now: Instant) -> Option<u32> {
+        let (since, from) = self.trial.take()?;
+        if now.duration_since(since) >= UP_TRIAL {
+            return None;
+        }
+        self.up_after = (self.up_after * 2).min(UP_AFTER_MAX);
+        self.set(from, now);
+        Some(from)
+    }
+
+    fn on_hold(&mut self, now: Instant) -> Option<u32> {
+        if let Some(kbps) = self.trial_failed(now) {
+            return Some(kbps);
+        }
+        self.calm_since = now;
+        self.holds.push_back(now);
+        while self.holds.front().is_some_and(|t| now.duration_since(*t) > HOLD_WINDOW) {
+            self.holds.pop_front();
+        }
+        if self.holds.len() >= HOLDS_TO_STEP && now.duration_since(self.changed_at) > SETTLE { self.down(now) } else { None }
+    }
+
+    fn on_long_hold(&mut self, now: Instant) -> Option<u32> {
+        if let Some(kbps) = self.trial_failed(now) {
+            return Some(kbps);
+        }
+        if now.duration_since(self.changed_at) > SETTLE { self.down(now) } else { None }
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<u32> {
+        if self.trial.is_some_and(|(since, _)| now.duration_since(since) >= UP_TRIAL) {
+            self.trial = None;
+            self.up_after = UP_AFTER;
+        }
+        if self.kbps >= self.max || now.duration_since(self.calm_since) < self.up_after || now.duration_since(self.changed_at) < self.up_after {
+            return None;
+        }
+        let from = self.kbps;
+        self.set(self.max, now);
+        self.trial = Some((now, from));
+        Some(self.max)
+    }
+
+    fn down(&mut self, now: Instant) -> Option<u32> {
+        let next = LADDER.iter().copied().find(|&k| k < self.kbps)?;
+        self.set(next, now);
+        Some(next)
+    }
+
+    fn set(&mut self, kbps: u32, now: Instant) {
+        self.kbps = kbps;
+        self.changed_at = now;
+        self.calm_since = now;
+        self.holds.clear();
+    }
+}
+
+enum Outcome {
+    Ended,
+    Quality(u32),
+    CloseGame,
+}
+
+fn restartable(app: &str) -> bool {
+    matches!(app, "Steam Big Picture" | "Desktop")
+}
+
+fn default_fps() -> u32 {
+    60
+}
+fn default_kbps() -> u32 {
+    20_000
+}
+
+/// How long a game the car left without End keeps running, so Play picks it up again.
+const IDLE_QUIT: Duration = Duration::from_secs(10 * 60);
+
+pub const ENDED_ON_PC: &str = "The stream was ended on your PC.";
+pub const TURNED_OFF: &str = "Gigaplay is turned off on your PC. Open Gigaplay on the PC and turn it on.";
+
+struct Current {
+    id: String,
+    stop: watch::Sender<bool>,
+    quit: Arc<AtomicBool>,
+    why: Arc<Mutex<Option<&'static str>>>,
+}
+
+static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+/// Held while Sunshine closes an app. A new app waits for it: Sunshine puts the display back a
+/// moment after a close, and did it under a game started meanwhile.
+static CLOSING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// True while `quit_app` holds `CLOSING`, so asking the phase never takes the lock itself.
+static CLOSING_NOW: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+static LINGERING: AtomicBool = AtomicBool::new(false);
+/// When a game the car left closes (Unix seconds). Kept in a file too, so a restarted service
+/// keeps the deadline.
+static LEFT_UNTIL: AtomicU64 = AtomicU64::new(0);
+static OFF: AtomicBool = AtomicBool::new(false);
+
+pub fn lingering() -> bool {
+    LINGERING.load(Ordering::SeqCst)
+}
+
+pub fn active() -> bool {
+    CURRENT.lock().map(|c| c.is_some()).unwrap_or(false)
+}
+
+pub fn off() -> bool {
+    OFF.load(Ordering::SeqCst)
+}
+
+/// In the data folder while this PC is turned off.
+pub const OFF_FILE: &str = "off";
+
+fn off_file() -> PathBuf {
+    state::data_dir().join(OFF_FILE)
+}
+
+pub fn restore_off() {
+    OFF.store(off_file().exists(), Ordering::SeqCst);
+}
+
+pub fn set_off(off: bool) {
+    OFF.store(off, Ordering::SeqCst);
+    let kept = if off { std::fs::write(off_file(), b"") } else { std::fs::remove_file(off_file()) };
+    if let Err(err) = kept
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!("the off switch won't hold across a restart: {err}");
+    }
+}
+
+fn left_file() -> PathBuf {
+    state::data_dir().join("left-running")
+}
+
+fn set_left(until: Option<u64>) {
+    LEFT_UNTIL.store(until.unwrap_or(0), Ordering::SeqCst);
+    let _ = match until {
+        Some(until) => std::fs::write(left_file(), until.to_string()),
+        None => std::fs::remove_file(left_file()),
+    };
+}
+
+/// Never more than the whole wait: a clock set back mustn't keep a game open for hours.
+fn wait_left(until: u64, now: u64) -> Duration {
+    Duration::from_secs(until.saturating_sub(now)).min(IDLE_QUIT)
+}
+
+pub fn phase() -> (Stream, Option<u64>) {
+    if CLOSING_NOW.load(Ordering::SeqCst) {
+        (Stream::Closing, None)
+    } else if active() {
+        (Stream::Playing, None)
+    } else if lingering() {
+        (Stream::Left, Some(LEFT_UNTIL.load(Ordering::SeqCst).saturating_sub(crate::win::now_secs())))
+    } else {
+        (Stream::None, None)
+    }
+}
+
+type DataSocket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn data_socket(state: &State, session: &str) -> Result<(SplitSink<DataSocket, Message>, SplitStream<DataSocket>)> {
+    let (device_id, device_key) = state.device()?;
+    // Nagle off: a frame's last packet would wait for the previous ones' acknowledgement.
+    let (ws, _) = connect_async_with_config(ws_url(&state.server(), "/pc/data").as_str(), None, true).await.context("connect to the media server")?;
+    let (mut tx, rx) = ws.split();
+    tx.send(Message::text(json!({ "t": "hello", "id": device_id, "key": device_key, "s": session }).to_string())).await?;
+    Ok((tx, rx))
+}
+
+async fn refuse(session: &str, state: &State, why: &str) -> Result<()> {
+    let (mut tx, _rx) = data_socket(state, session).await?;
+    tx.send(Message::text(json!({ "t": "end", "reason": why }).to_string())).await?;
+    tx.close().await?;
+    Ok(())
+}
+
+pub fn start(params: StartParams, state: State) {
+    if off() {
+        info!(session = %params.s, "Gigaplay is turned off on this PC: telling the car");
+        tokio::spawn(async move {
+            if let Err(err) = refuse(&params.s, &state, TURNED_OFF).await {
+                warn!(session = %params.s, "couldn't tell the car: {err:#}");
+            }
+        });
+        return;
+    }
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let quit = Arc::new(AtomicBool::new(false));
+    let why = Arc::new(Mutex::new(None));
+    // Read now, not when it ends: a session taken over by a new one ends after the new one
+    // started, and its idle timer would then close the new one's game.
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    LINGERING.store(false, Ordering::SeqCst);
+    set_left(None);
+    if let Ok(mut current) = CURRENT.lock() {
+        let next = Current { id: params.s.clone(), stop: stop_tx, quit: quit.clone(), why: why.clone() };
+        if let Some(old) = current.replace(next) {
+            let _ = old.stop.send(true);
+        }
+    }
+    tokio::spawn(async move {
+        let id = params.s.clone();
+        match run(params, state.clone(), stop_rx, quit.clone(), why).await {
+            Ok(()) => info!(session = %id, "session ended"),
+            Err(err) => warn!(session = %id, "session failed: {err:#}"),
+        }
+        if let Ok(mut current) = CURRENT.lock()
+            && current.as_ref().is_some_and(|c| c.id == id)
+        {
+            *current = None;
+        }
+        if quit.load(Ordering::SeqCst) {
+            quit_app(&state, Quit::KeepTrying).await;
+        } else {
+            quit_when_idle(state, generation, IDLE_QUIT);
+        }
+    });
+}
+
+pub fn end_from_pc(state: State, why: &'static str) {
+    if let Ok(current) = CURRENT.lock()
+        && let Some(c) = current.as_ref()
+    {
+        if let Ok(mut reason) = c.why.lock() {
+            *reason = Some(why);
+        }
+        c.quit.store(true, Ordering::SeqCst);
+        let _ = c.stop.send(true);
+        return;
+    }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    tokio::spawn(async move { quit_app(&state, Quit::KeepTrying).await });
+}
+
+pub fn stop(id: &str, quit: bool) {
+    if let Ok(current) = CURRENT.lock()
+        && let Some(c) = current.as_ref()
+        && c.id == id
+    {
+        if quit {
+            c.quit.store(true, Ordering::SeqCst);
+        }
+        let _ = c.stop.send(true);
+    }
+}
+
+pub async fn adopt_left_running(state: &State) {
+    if active() || state.pairing.is_none() {
+        return;
+    }
+    if crate::demand::controlled() && !crate::demand::running() {
+        set_left(None);
+        return;
+    }
+    let _held = crate::demand::keep(crate::demand::AFTER_ERRAND);
+    let Ok(host) = sunshine::host(state).await else { return };
+    // Sunshine not answering yet says nothing about the game: the note stays for the next start.
+    let Ok(running) = host.current_game().await else { return };
+    if running == 0 {
+        set_left(None);
+    } else if !active() {
+        let noted = std::fs::read_to_string(left_file()).ok().and_then(|text| text.trim().parse::<u64>().ok());
+        let wait = noted.map_or(IDLE_QUIT, |until| wait_left(until, crate::win::now_secs()));
+        info!(running, secs = wait.as_secs(), "an app is still running with no car (left before this start): closing it then unless the car comes back");
+        quit_when_idle(state.clone(), GENERATION.load(Ordering::SeqCst), wait);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quit {
+    /// Inside a stream: the car is waiting.
+    Once,
+    /// The stream is over: get the PC back.
+    KeepTrying,
+}
+
+/// Sunshine can be busy or restarting; one refused quit would leave the game running.
+const QUIT_AGAIN_AFTER: [Duration; 5] =
+    [Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(40)];
+
+struct Closing;
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        CLOSING_NOW.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn quit_app(state: &State, quit: Quit) {
+    let _closing = CLOSING.lock().await;
+    CLOSING_NOW.store(true, Ordering::SeqCst);
+    let _now = Closing;
+    LINGERING.store(false, Ordering::SeqCst);
+    if crate::demand::controlled() && !crate::demand::running() {
+        set_left(None);
+        return;
+    }
+    let _held = crate::demand::keep(crate::demand::AFTER_ERRAND);
+    let generation = GENERATION.load(Ordering::SeqCst);
+    let mut again = QUIT_AGAIN_AFTER.iter();
+    loop {
+        let err = match quit_once(state).await {
+            Ok(()) => {
+                info!("quit the app on this PC");
+                set_left(None);
+                return;
+            }
+            Err(err) => err,
+        };
+        let Some(wait) = again.next().filter(|_| quit == Quit::KeepTrying) else {
+            warn!("couldn't quit the app: {err:#}");
+            if quit == Quit::KeepTrying {
+                // Overdue: the service's next start closes it at once.
+                set_left(Some(crate::win::now_secs()));
+            }
+            return;
+        };
+        debug!("couldn't quit the app yet, trying again in {wait:?}: {err:#}");
+        // A stream starting meanwhile waits for this close (CLOSING): let it in at once.
+        let until = Instant::now() + *wait;
+        while Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if GENERATION.load(Ordering::SeqCst) != generation {
+                info!("the car is back; the app is its stream's now");
+                return;
+            }
+        }
+    }
+}
+
+/// Through Sunshine's API, or for someone else's Sunshine (no login), its stream API.
+async fn quit_once(state: &State) -> Result<()> {
+    let Err(err) = sunshine::close_app(state).await else { return Ok(()) };
+    debug!("quit through Sunshine's settings API: {err:#}");
+    sunshine::host(state).await?.cancel().await.map_err(|err| anyhow!("{err}"))?;
+    Ok(())
+}
+
+fn quit_when_idle(state: State, generation: u64, wait: Duration) {
+    if GENERATION.load(Ordering::SeqCst) != generation {
+        return;
+    }
+    LINGERING.store(true, Ordering::SeqCst);
+    set_left(Some(crate::win::now_secs() + wait.as_secs()));
+    tokio::spawn(async move {
+        tokio::time::sleep(wait).await;
+        if GENERATION.load(Ordering::SeqCst) == generation && !active() {
+            info!("nobody came back to the game; quitting it");
+            quit_app(&state, Quit::KeepTrying).await;
+        }
+    });
+}
+
+async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>, quit: Arc<AtomicBool>, why: Arc<Mutex<Option<&'static str>>>) -> Result<()> {
+    let (mut ws_tx, mut ws_rx) = data_socket(&state, &params.s).await?;
+    let ended = || json!({ "t": "end", "reason": why.lock().ok().and_then(|mut why| why.take()).unwrap_or("ended") });
+
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if ws_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.close().await;
+    });
+
+    let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
+    let _held = match held {
+        Ok(held) => held,
+        Err(err) => {
+            send_json(&out, &json!({ "t": "end", "reason": format!("Sunshine didn't start: {err:#}") }));
+            drop(out);
+            let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+            return Err(err);
+        }
+    };
+    let mut adapt = Adapt::new(params.kbps, params.max.unwrap_or(params.kbps));
+    // The first start is tried once; a resume, up to four times.
+    let mut tries = 1;
+    let result = loop {
+        let attempt = StartParams { kbps: adapt.kbps, ..params.clone() };
+        let mut tried = 0;
+        let connected = loop {
+            tried += 1;
+            match connect_stream(&attempt, &state, false).await {
+                Err(err) if tried < tries => {
+                    debug!("resume at {} kbps, try {tried}: {err:#}", attempt.kbps);
+                    // Right after a disconnect Sunshine can need a moment before it resumes.
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                }
+                other => break other,
+            }
+        };
+        tries = 4;
+        match connected {
+            Ok(Started { stream, mut ready, app }) => {
+                ready["kbps"] = json!(adapt.kbps);
+                info!(%ready, "stream started");
+                send_json(&out, &ready);
+                match relay(stream, &out, &mut ws_rx, &mut stop, &quit, &mut adapt, restartable(&app), &attempt, &state).await {
+                    Ok(Outcome::Quality(kbps)) if !*stop.borrow() => {
+                        info!(kbps, "changing quality");
+                        continue;
+                    }
+                    Ok(Outcome::CloseGame) if !*stop.borrow() => {
+                        quit_app(&state, Quit::Once).await;
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if *stop.borrow() {
+                            send_json(&out, &ended());
+                            break Ok(());
+                        }
+                        info!("starting the app again after Close game");
+                        continue;
+                    }
+                    Ok(_) => {
+                        send_json(&out, &ended());
+                        break Ok(());
+                    }
+                    Err(err) => {
+                        send_json(&out, &ended());
+                        break Err(err);
+                    }
+                }
+            }
+            Err(err) => {
+                send_json(&out, &json!({ "t": "end", "reason": format!("{err:#}") }));
+                break Err(err);
+            }
+        }
+    };
+
+    drop(out);
+    let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
+    result
+}
+
+struct Started {
+    stream: MoonlightStream,
+    ready: Value,
+    app: String,
+}
+
+/// `picture_only`: a second stream for a quality change, of the app already running, without
+/// the controller.
+async fn connect_stream(params: &StartParams, state: &State, picture_only: bool) -> Result<Started> {
+    if state.pairing.is_none() {
+        bail!("Gigaplay isn't paired with Sunshine on this PC; run the installer again");
+    }
+    let host = sunshine::host(state).await.context("Sunshine isn't answering")?;
+
+    let apps = host.app_list().await.context("list Sunshine's apps")?;
+    let wanted = params.app.as_deref().unwrap_or("Steam Big Picture");
+    let app = apps
+        .iter()
+        .find(|app| app.title == wanted)
+        .or_else(|| apps.iter().find(|app| app.title.eq_ignore_ascii_case("Steam Big Picture")))
+        .or_else(|| apps.first())
+        .ok_or_else(|| anyhow!("Sunshine has no apps to start"))?;
+    if !picture_only {
+        let since = Instant::now();
+        drop(CLOSING.lock().await);
+        if since.elapsed() > Duration::from_millis(50) {
+            info!(waited = ?since.elapsed(), "waited for the last app to close");
+        }
+    }
+    // Another app left running would be resumed instead: close it.
+    let running = host.current_game().await.unwrap_or(0);
+    if picture_only && running != app.id.0 {
+        bail!("{} isn't running any more", app.title);
+    }
+    if running != 0 && running != app.id.0 {
+        info!(running, wanted = %app.title, "closing the other app first");
+        quit_app(state, Quit::Once).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    // Sunshine starts the app now, not resuming it: games that start from here on are the car's.
+    if running != app.id.0 {
+        closer::mark_start();
+        crate::games::note_started(&app.title);
+    }
+
+    let mut settings = stream_settings(params, picture_only);
+    settings.adjust_for_server(host.version().await?, &host.gfe_version().await?, host.server_codec_mode_support().await?)?;
+    info!(?settings, app = %app.title, "starting stream");
+    let keys = (AesKey::new_random(&RustCryptoBackend)?, AesIv::new_random(&RustCryptoBackend)?);
+    let config = host
+        .start_stream(AppId(app.id.0), &settings, keys.0, keys.1, MoonlightStreamSetup::launch_query_parameters())
+        .await
+        .context("Sunshine couldn't start the app")?;
+    let stream =
+        MoonlightStream::connect(config, settings, Arc::new(RustCryptoBackend), VideoCapabilities::default()).await.context("connect to Sunshine's stream")?;
+
+    let audio = stream.audio_setup();
+    let video = stream.video_setup();
+    info!(format = ?video.format, "stream video format");
+    let ready = json!({
+        "t": "ready",
+        "format": video.format as u32,
+        "w": params.w,
+        "h": params.h,
+        "fps": params.fps,
+        "app": app.title,
+        "audio": {
+            "rate": audio.sample_rate,
+            "channels": audio.channel_count,
+            "streams": audio.streams,
+            "coupled": audio.coupled_streams,
+            "samples": audio.samples_per_frame,
+            "mapping": audio.mapping.to_vec(),
+        },
+    });
+    Ok(Started { stream, ready, app: app.title.clone() })
+}
+
+fn stream_settings(params: &StartParams, picture_only: bool) -> MoonlightStreamSettings {
+    let formats = if params.hevc { VideoFormats::H264 | VideoFormats::H265 } else { VideoFormats::H264 };
+    let pads = if picture_only { ActiveGamepads::empty() } else { ActiveGamepads::GAMEPAD_1 };
+    MoonlightStreamSettings {
+        width: params.w,
+        height: params.h,
+        fps: params.fps,
+        fps_x100: params.fps * 100,
+        bitrate: params.kbps,
+        packet_size: 1024,
+        streaming_remotely: StreamingConfig::Auto,
+        supported_video_formats: formats,
+        hdr: false,
+        color_space: ColorSpace::Rec709,
+        color_range: ColorRange::Limited,
+        audio_config: AudioConfig::STEREO,
+        local_audio_play_mode: false,
+        encryption_flags: EncryptionFlags::AUDIO | EncryptionFlags::FOUNDATION_MICROPHONE,
+        sops: true,
+        gamepads_attached: pads,
+        gamepads_persist_after_disconnect: false,
+        enable_mic: false,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t")]
+enum FromCar {
+    #[serde(rename = "idr")]
+    Idr,
+    #[serde(rename = "stop")]
+    Stop {
+        #[serde(default)]
+        quit: bool,
+    },
+    #[serde(rename = "close_game")]
+    CloseGame,
+    #[serde(rename = "pads")]
+    Pads {
+        #[serde(default)]
+        pads: Value,
+    },
+    #[serde(rename = "osk")]
+    Osk,
+    #[serde(rename = "type")]
+    Type {
+        #[serde(default)]
+        back: u32,
+        #[serde(default)]
+        s: String,
+    },
+    #[serde(rename = "keys")]
+    Keys { vk: Vec<u16> },
+    #[serde(other)]
+    Other,
+}
+
+struct Feed {
+    stream: MoonlightStream,
+    kbps: u32,
+}
+
+type OpenFuture = Pin<Box<dyn Future<Output = Result<Started>> + Send>>;
+
+/// A quality change without a gap: a second stream opens at the new rate beside the first, and
+/// its picture takes over at its first keyframe. The first stream keeps the controller and the
+/// sound throughout, so the game never loses its controller.
+enum Switch {
+    Opening(u32, OpenFuture),
+    Waiting(Box<Feed>),
+    ToMain,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Src {
+    Main,
+    Alt,
+    Next,
+}
+
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(6);
+/// A replaced stream is driven this long more, so Sunshine hears it close.
+const RETIRE_FOR: Duration = Duration::from_secs(2);
+const STOP_GRACE: Duration = Duration::from_secs(1);
+
+async fn next_of(feed: &mut Option<Feed>) -> Result<MoonlightStreamEvent> {
+    match feed {
+        Some(feed) => Ok(feed.stream.drive().await?),
+        None => std::future::pending().await,
+    }
+}
+
+async fn next_of_retiring(retiring: &mut Option<(Feed, Instant)>) -> bool {
+    match retiring {
+        Some((feed, _)) => feed.stream.drive().await.is_err(),
+        None => std::future::pending().await,
+    }
+}
+
+enum SwitchStep {
+    Opened(Result<Box<Started>>),
+    Event(Result<MoonlightStreamEvent>),
+}
+
+async fn next_of_switch(switch: &mut Option<Switch>) -> SwitchStep {
+    match switch {
+        Some(Switch::Opening(_, opening)) => SwitchStep::Opened(opening.as_mut().await.map(Box::new)),
+        Some(Switch::Waiting(feed)) => SwitchStep::Event(feed.stream.drive().await.map_err(anyhow::Error::from)),
+        _ => std::future::pending().await,
+    }
+}
+
+struct Gate {
+    closed: Option<Instant>,
+    asked: Instant,
+    opened: Instant,
+    congested: Option<Instant>,
+}
+
+enum Pass {
+    Send,
+    Skip,
+    Keyframe,
+    Closed,
+}
+
+impl Gate {
+    fn new(now: Instant) -> Self {
+        Self { closed: None, asked: now, opened: now, congested: None }
+    }
+
+    fn frame(&mut self, latency: &mut Latency, keyframe: bool, now: Instant, kbps: u32) -> Pass {
+        if let Some(since) = self.closed {
+            if now.duration_since(since) >= REBASE_AFTER && latency.queued(now) > CAUGHT_UP && !latency.stalled(now) {
+                debug!("still behind without video: the link is slower now");
+                latency.rebase();
+            }
+            if latency.queued(now) > CAUGHT_UP {
+                return Pass::Skip;
+            }
+            if keyframe {
+                info!(closed_for = ?now.duration_since(since), "car caught up, video again");
+                self.closed = None;
+                self.opened = now;
+                return Pass::Send;
+            }
+            if now.duration_since(self.asked) < KEYFRAME_EVERY {
+                return Pass::Skip;
+            }
+            self.asked = now;
+            return Pass::Keyframe;
+        }
+        let close = match latency.backlog(now) {
+            Backlog::Clear => {
+                self.congested = None;
+                false
+            }
+            Backlog::Congested => {
+                let since = *self.congested.get_or_insert(now);
+                now.duration_since(since) >= CONGESTED_FOR && now.duration_since(self.opened) >= KEYFRAME_GRACE
+            }
+            Backlog::Severe => true,
+        };
+        if !close {
+            return Pass::Send;
+        }
+        warn!(queued = ?latency.queued(now), kbps, "car is behind, holding video until it catches up");
+        self.congested = None;
+        self.closed = Some(now);
+        Pass::Closed
+    }
+}
+
+struct Feeds {
+    main: Feed,
+    alt: Option<Feed>,
+    switch: Option<Switch>,
+    switch_since: Instant,
+    retiring: Option<(Feed, Instant)>,
+}
+
+impl Feeds {
+    fn picture(&mut self) -> &mut MoonlightStream {
+        match self.alt.as_mut() {
+            Some(alt) => &mut alt.stream,
+            None => &mut self.main.stream,
+        }
+    }
+
+    fn picture_kbps(&self) -> u32 {
+        self.alt.as_ref().map_or(self.main.kbps, |a| a.kbps)
+    }
+
+    fn of(&mut self, src: Src) -> Option<&mut MoonlightStream> {
+        match src {
+            Src::Main => Some(&mut self.main.stream),
+            Src::Alt => self.alt.as_mut().map(|a| &mut a.stream),
+            Src::Next => match self.switch.as_mut() {
+                Some(Switch::Waiting(f)) => Some(&mut f.stream),
+                _ => None,
+            },
+        }
+    }
+
+    fn retire(&mut self, mut feed: Feed, now: Instant) {
+        let _ = feed.stream.disconnect();
+        self.retiring = Some((feed, now));
+    }
+
+    fn plan(&mut self, kbps: u32, params: &StartParams, state: &State, out: &UnboundedSender<Message>) {
+        info!(kbps, "the car's connection: switching quality");
+        send_json(out, &json!({ "t": "quality", "kbps": kbps, "seamless": true }));
+        self.switch_since = Instant::now();
+        if kbps == self.main.kbps {
+            if self.alt.is_some() {
+                self.switch = Some(Switch::ToMain);
+                let _ = self.main.stream.send_raw(ControlPacket::RequestIdr);
+            }
+        } else {
+            let attempt = StartParams { kbps, ..params.clone() };
+            let state = state.clone();
+            self.switch = Some(Switch::Opening(kbps, Box::pin(async move { connect_stream(&attempt, &state, true).await })));
+        }
+    }
+
+    fn disconnect_all(&mut self) {
+        let _ = self.main.stream.disconnect();
+        if let Some(alt) = self.alt.as_mut() {
+            let _ = alt.stream.disconnect();
+        }
+        if matches!(self.switch, Some(Switch::Opening(..))) {
+            self.switch = None;
+        }
+        if let Some(Switch::Waiting(f)) = self.switch.as_mut() {
+            let _ = f.stream.disconnect();
+        }
+    }
+
+    fn waiting_alive(&mut self) -> bool {
+        match self.switch.as_mut() {
+            Some(Switch::Waiting(f)) => f.stream.is_alive(),
+            _ => false,
+        }
+    }
+
+    fn others_closed(&mut self) -> bool {
+        self.alt.as_mut().is_none_or(|a| !a.stream.is_alive()) && !self.waiting_alive() && self.retiring.as_mut().is_none_or(|(r, _)| !r.stream.is_alive())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn relay<S>(
+    stream: MoonlightStream,
+    out: &UnboundedSender<Message>,
+    ws_rx: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    quit: &AtomicBool,
+    adapt: &mut Adapt,
+    can_restart: bool,
+    params: &StartParams,
+    state: &State,
+) -> Result<Outcome>
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let mut stats_ticker = pin!(interval(Duration::from_secs(1)));
+    let mut ticks: u64 = 0;
+    let mut frames_at_log: u64 = 0;
+    let mut holds_at_log: u64 = 0;
+    let mut holds: u64 = 0;
+    let mut was_holding = false;
+    let mut audio: u64 = 0;
+    let mut audio_at_log: u64 = 0;
+    let mut ping_ticker = pin!(interval(Duration::from_millis(100)));
+    let mut latency = Latency::default();
+
+    let start = Instant::now();
+    let mut feeds = Feeds { main: Feed { stream, kbps: adapt.kbps }, alt: None, switch: None, switch_since: start, retiring: None };
+    let mut gate = Gate::new(start);
+    let mut stopped = false;
+    let mut stopped_at: Option<Instant> = None;
+    let mut connected = [false; 4];
+    // The controller is there from the start: a game started without one may never notice it,
+    // and the car's browser shows one only after a button is pressed.
+    let pad_type = controller_for(params.app.as_deref().unwrap_or("Steam Big Picture"));
+    pad_arrival(&mut feeds.main.stream, 0, &mut connected, pad_type);
+    let mut frames: u64 = 0;
+    let mut change: Option<u32> = None;
+    let mut close_game = false;
+    let mut osk_check: Option<Instant> = None;
+
+    macro_rules! stop_all {
+        () => {{
+            stopped = true;
+            stopped_at.get_or_insert_with(Instant::now);
+            feeds.disconnect_all();
+        }};
+    }
+    macro_rules! reconnect {
+        ($kbps:expr) => {{
+            let kbps = $kbps;
+            info!(kbps, "the car's connection: switching quality (reconnecting)");
+            send_json(out, &json!({ "t": "quality", "kbps": kbps }));
+            change = Some(kbps);
+            stop_all!();
+        }};
+    }
+
+    loop {
+        let now = Instant::now();
+        latency.expire(now);
+
+        if feeds.retiring.as_mut().is_some_and(|(r, since)| !r.stream.is_alive() || now.duration_since(*since) >= RETIRE_FOR) {
+            feeds.retiring = None;
+        }
+        if stopped {
+            if (!feeds.main.stream.is_alive() && feeds.others_closed()) || stopped_at.is_some_and(|t| now.duration_since(t) >= STOP_GRACE) {
+                break;
+            }
+        } else {
+            if !feeds.main.stream.is_alive() {
+                break;
+            }
+            if feeds.alt.as_mut().is_some_and(|a| !a.stream.is_alive()) {
+                warn!("the second stream ended; the first one's picture again");
+                feeds.alt = None;
+                if matches!(feeds.switch, Some(Switch::ToMain)) {
+                    feeds.switch = None;
+                }
+                adapt.set(feeds.main.kbps, now);
+                let _ = feeds.main.stream.send_raw(ControlPacket::RequestIdr);
+            }
+            let waiting_died = matches!(feeds.switch, Some(Switch::Waiting(_))) && !feeds.waiting_alive();
+            if waiting_died || (feeds.switch.is_some() && now.duration_since(feeds.switch_since) >= SWITCH_TIMEOUT) {
+                warn!(kbps = adapt.kbps, "the new stream didn't take over; reconnecting instead");
+                reconnect!(adapt.kbps);
+                continue;
+            }
+            if feeds.switch.is_none()
+                && gate.closed.is_some_and(|since| now.duration_since(since) >= LONG_HOLD)
+                && let Some(kbps) = adapt.on_long_hold(now)
+            {
+                feeds.plan(kbps, params, state, out);
+            }
+        }
+        let main_alive = feeds.main.stream.is_alive();
+
+        let media: Option<(Src, MoonlightStreamEvent)> = select! {
+            result = feeds.main.stream.drive(), if main_alive => Some((Src::Main, result?)),
+            result = next_of(&mut feeds.alt) => match result {
+                Ok(event) => Some((Src::Alt, event)),
+                Err(err) => {
+                    debug!("second stream: {err:#}");
+                    if let Some(mut alt) = feeds.alt.take() {
+                        let _ = alt.stream.disconnect();
+                    }
+                    if !stopped {
+                        adapt.set(feeds.main.kbps, now);
+                        let _ = feeds.main.stream.send_raw(ControlPacket::RequestIdr);
+                    }
+                    None
+                }
+            },
+            step = next_of_switch(&mut feeds.switch) => match step {
+                SwitchStep::Opened(Ok(started)) => {
+                    let kbps = match feeds.switch {
+                        Some(Switch::Opening(kbps, _)) => kbps,
+                        _ => adapt.kbps,
+                    };
+                    debug!(kbps, took = ?feeds.switch_since.elapsed(), "second stream open, waiting for its keyframe");
+                    feeds.switch = Some(Switch::Waiting(Box::new(Feed { stream: started.stream, kbps })));
+                    None
+                }
+                SwitchStep::Opened(Err(err)) => {
+                    feeds.switch = None;
+                    warn!("couldn't open a second stream: {err:#}");
+                    if !stopped {
+                        reconnect!(adapt.kbps);
+                    }
+                    None
+                }
+                SwitchStep::Event(Ok(event)) => Some((Src::Next, event)),
+                SwitchStep::Event(Err(err)) => {
+                    debug!("new stream: {err:#}");
+                    if let Some(Switch::Waiting(mut f)) = feeds.switch.take() {
+                        let _ = f.stream.disconnect();
+                    }
+                    if !stopped {
+                        reconnect!(adapt.kbps);
+                    }
+                    None
+                }
+            },
+            failed = next_of_retiring(&mut feeds.retiring) => {
+                if failed {
+                    feeds.retiring = None;
+                }
+                None
+            }
+            _ = ping_ticker.tick() => {
+                let _ = out.send(Message::binary(packet(PING, &latency.ping(Instant::now()))));
+                None
+            }
+            _ = stats_ticker.tick() => {
+                let now = Instant::now();
+                if !stopped && feeds.switch.is_none() && gate.closed.is_none()
+                    && let Some(kbps) = adapt.tick(now) {
+                        feeds.plan(kbps, params, state, out);
+                    }
+                let spread = latency.spread();
+                if osk_check.is_some_and(|at| now >= at) {
+                    osk_check = None;
+                    if keys::on_screen_keyboard_open() {
+                        info!("keyboard button: the On-Screen Keyboard is open");
+                    } else {
+                        warn!("keyboard button: the On-Screen Keyboard didn't open (Ctrl + Windows + O)");
+                    }
+                }
+                if gate.closed.is_some() && !was_holding {
+                    holds += 1;
+                }
+                was_holding = gate.closed.is_some();
+                ticks += 1;
+                if ticks.is_multiple_of(10) {
+                    let ms = |d: Duration| d.as_millis() as u64;
+                    info!(
+                        car_rtt_low = spread.map(|s| ms(s.0)),
+                        car_rtt_mid = spread.map(|s| ms(s.1)),
+                        car_rtt_high = spread.map(|s| ms(s.2)),
+                        fps = (frames - frames_at_log) / 10,
+                        kbps = feeds.picture_kbps(),
+                        holds = holds - holds_at_log,
+                        audio = audio - audio_at_log,
+                        "latency"
+                    );
+                    frames_at_log = frames;
+                    holds_at_log = holds;
+                    audio_at_log = audio;
+                }
+                send_json(out, &json!({
+                    "t": "rtt",
+                    "car_ms": spread.map(|s| s.1.as_millis() as u64),
+                    "queue_ms": latency.queued(now).as_millis() as u64,
+                    "frames": frames,
+                    "holding": gate.closed.is_some(),
+                    "kbps": feeds.picture_kbps(),
+                }));
+                None
+            }
+            changed = stop.changed(), if !stopped => {
+                if changed.is_err() || *stop.borrow() {
+                    info!("asked to stop");
+                    stop_all!();
+                }
+                None
+            }
+            message = ws_rx.next(), if !stopped => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    _ => {
+                        info!("the car's connection closed");
+                        stop_all!();
+                        continue;
+                    }
+                };
+                match message {
+                    Message::Binary(data) => match data.first() {
+                        // The controller, the mouse and the sound stay on the main stream.
+                        Some(&PAD) if data.len() >= 16 => pad(&mut feeds.main.stream, &data, &mut connected, pad_type),
+                        Some(&PONG) => latency.pong(&data[1..], Instant::now()),
+                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) => mouse(&mut feeds.main.stream, &data),
+                        _ => {}
+                    },
+                    Message::Text(text) => match serde_json::from_str::<FromCar>(text.as_str()) {
+                        Ok(FromCar::Idr) => {
+                            let _ = feeds.picture().send_raw(ControlPacket::RequestIdr);
+                        }
+                        Ok(FromCar::Stop { quit: end }) => {
+                            info!(end, "the car stopped the stream");
+                            if end {
+                                quit.store(true, Ordering::SeqCst);
+                            }
+                            stop_all!();
+                        }
+                        Ok(FromCar::CloseGame) if can_restart => {
+                            info!("Close game: closing the games, then starting the app again");
+                            send_json(out, &json!({ "t": "closing" }));
+                            close_game = true;
+                            stop_all!();
+                        }
+                        Ok(FromCar::CloseGame) => {
+                            info!("Close game in a game's own app: same as End");
+                            quit.store(true, Ordering::SeqCst);
+                            stop_all!();
+                        }
+                        Ok(FromCar::Pads { pads }) => info!(%pads, "the car's controllers"),
+                        Ok(FromCar::Osk) => {
+                            // The shortcut opens it, or closes it if it's open.
+                            let open = keys::on_screen_keyboard_open();
+                            info!(open, "keyboard button: pressing Ctrl + Windows + O");
+                            keys::press(&mut feeds.main.stream, &keys::ON_SCREEN_KEYBOARD);
+                            osk_check = (!open).then(|| Instant::now() + Duration::from_millis(1500));
+                        }
+                        Ok(FromCar::Type { back, s }) => keys::type_text(&mut feeds.main.stream, back, &s),
+                        Ok(FromCar::Keys { vk }) if !vk.is_empty() && vk.len() <= 4 && vk.iter().all(|&k| keys::phone_key(k)) => {
+                            keys::press(&mut feeds.main.stream, &vk);
+                        }
+                        _ => {}
+                    },
+                    Message::Close(_) => {
+                        info!("the car closed the stream");
+                        stop_all!();
+                    }
+                    _ => {}
+                }
+                None
+            }
+        };
+
+        let Some((src, event)) = media else { continue };
+        match event {
+            MoonlightStreamEvent::Audio(AudioStreamEvent::OnFrame(frame)) => {
+                // Sound goes on while video is held: hearing the game through a bad patch beats silence.
+                if src != Src::Main || stopped {
+                    continue;
+                }
+                audio += 1;
+                let _ = out.send(Message::binary(packet(AUDIO, &frame.buffer)));
+            }
+            MoonlightStreamEvent::Video(VideoStreamEvent::SignalIdr) => {
+                if let Some(Err(err)) = feeds.of(src).map(|stream| stream.send_raw(ControlPacket::RequestIdr)) {
+                    warn!("keyframe request failed: {err}");
+                }
+            }
+            MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
+                if stopped {
+                    continue;
+                }
+                let keyframe = frame.metadata().frame_type == ServerFrameType::Idr;
+                let now = Instant::now();
+                let picture = if feeds.alt.is_some() { Src::Alt } else { Src::Main };
+                let takes_over = keyframe && matches!((&feeds.switch, src), (Some(Switch::Waiting(_)), Src::Next) | (Some(Switch::ToMain), Src::Main));
+                if takes_over {
+                    let old = match feeds.switch.take() {
+                        Some(Switch::Waiting(feed)) => feeds.alt.replace(*feed),
+                        _ => feeds.alt.take(),
+                    };
+                    if let Some(old) = old {
+                        feeds.retire(old, now);
+                    }
+                    info!(kbps = feeds.picture_kbps(), took = ?now.duration_since(feeds.switch_since), "quality switched without a gap");
+                    send_json(out, &json!({ "t": "switch", "kbps": feeds.picture_kbps() }));
+                    gate.opened = now;
+                    gate.congested = None;
+                } else if src != picture {
+                    continue;
+                }
+                match gate.frame(&mut latency, keyframe, now, feeds.picture_kbps()) {
+                    Pass::Send => {
+                        let _ = out.send(Message::binary(video_packet(keyframe, frame.metadata().timestamp, frame.raw())));
+                        frames += 1;
+                    }
+                    Pass::Skip => {}
+                    Pass::Keyframe => {
+                        let _ = feeds.picture().send_raw(ControlPacket::RequestIdr);
+                    }
+                    Pass::Closed => {
+                        if feeds.switch.is_none()
+                            && let Some(kbps) = adapt.on_hold(now)
+                        {
+                            feeds.plan(kbps, params, state, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(match change {
+        _ if close_game => Outcome::CloseGame,
+        Some(kbps) => Outcome::Quality(kbps),
+        None => Outcome::Ended,
+    })
+}
+
+fn controller_for(app: &str) -> ControllerType {
+    if crate::games::reads_playstation(app) { ControllerType::PlayStation } else { ControllerType::Xbox }
+}
+
+fn pad_arrival(stream: &mut MoonlightStream, index: u8, connected: &mut [bool; 4], ty: ControllerType) {
+    if connected[index as usize] {
+        return;
+    }
+    connected[index as usize] = true;
+    let supported = BUTTONS.iter().fold(ControllerButtons::empty(), |all, (_, b)| all | *b);
+    if let Err(err) = stream.send_input(ClientInputEvent::ControllerConnect {
+        controller_number: index,
+        ty,
+        capabilities: ControllerCapabilities::ANALOG_TRIGGERS | ControllerCapabilities::RUMBLE,
+        supported_buttons: supported,
+    }) {
+        warn!("controller arrival: {err}");
+    }
+    if let Err(err) = stream.send_input(ClientInputEvent::ControllerState {
+        controller_number: index,
+        pressed_buttons: ControllerButtons::empty(),
+        left_trigger: 0.0,
+        right_trigger: 0.0,
+        left_stick_x: 0.0,
+        left_stick_y: 0.0,
+        right_stick_x: 0.0,
+        right_stick_y: 0.0,
+    }) {
+        debug!("controller resting state: {err}");
+    }
+    info!(index, kind = ?ty, "controller connected");
+}
+
+fn pad(stream: &mut MoonlightStream, data: &[u8], connected: &mut [bool; 4], ty: ControllerType) {
+    let index = data[1].min(3);
+    let bits = u32::from_le_bytes([data[2], data[3], data[4], data[5]]);
+    let axis = |i: usize| f32::from(i16::from_le_bytes([data[i], data[i + 1]])) / 32767.0;
+
+    pad_arrival(stream, index, connected, ty);
+
+    let pressed = BUTTONS.iter().filter(|(bit, _)| bits & (1 << bit) != 0).fold(ControllerButtons::empty(), |all, (_, b)| all | *b);
+    if let Err(err) = stream.send_input(ClientInputEvent::ControllerState {
+        controller_number: index,
+        pressed_buttons: pressed,
+        left_trigger: f32::from(data[6]) / 255.0,
+        right_trigger: f32::from(data[7]) / 255.0,
+        left_stick_x: axis(8),
+        // The Gamepad API's sticks point down for positive Y; GameStream's point up.
+        left_stick_y: -axis(10),
+        right_stick_x: axis(12),
+        right_stick_y: -axis(14),
+    }) {
+        debug!("controller state: {err}");
+    }
+}
+
+/// [6][x u16][y u16][width u16][height u16]: the pointer to a spot, in stream pixels;
+/// [7][button: 1 left, 2 middle, 3 right][1 down, 0 up]; [8][scroll i16, 120 a notch up].
+fn mouse(stream: &mut MoonlightStream, data: &[u8]) {
+    let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    let event = match data[0] {
+        MOUSE_TO if data.len() >= 9 => ClientInputEvent::MouseMoveAbsolute {
+            x: u16_at(1).min(i16::MAX as u16) as i16,
+            y: u16_at(3).min(i16::MAX as u16) as i16,
+            reference_width: u16_at(5).clamp(1, i16::MAX as u16) as i16,
+            reference_height: u16_at(7).clamp(1, i16::MAX as u16) as i16,
+        },
+        MOUSE_BUTTON if data.len() >= 3 => ClientInputEvent::MouseButton {
+            action: if data[2] == 1 { MouseButtonAction::Press } else { MouseButtonAction::Release },
+            button: match data[1] {
+                2 => MouseButton::Middle,
+                3 => MouseButton::Right,
+                _ => MouseButton::Left,
+            },
+        },
+        MOUSE_SCROLL if data.len() >= 3 => ClientInputEvent::MouseScrollVertical { scroll_y: i16::from_le_bytes([data[1], data[2]]) },
+        _ => return,
+    };
+    if let Err(err) = stream.send_input(event) {
+        debug!("mouse: {err}");
+    }
+}
+
+fn packet(kind: u8, data: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(1 + data.len());
+    packet.push(kind);
+    packet.extend_from_slice(data);
+    packet
+}
+
+fn video_packet(keyframe: bool, timestamp: Duration, frame: &[u8]) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(6 + frame.len());
+    packet.push(VIDEO);
+    packet.push(u8::from(keyframe));
+    packet.extend_from_slice(&(timestamp.as_micros() as u32).to_be_bytes());
+    packet.extend_from_slice(frame);
+    packet
+}
+
+fn send_json(out: &UnboundedSender<Message>, value: &Value) {
+    let _ = out.send(Message::text(value.to_string()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_game_left_running_keeps_its_deadline_across_a_restart() {
+        assert_eq!(wait_left(1000 + 600, 1240), Duration::from_secs(360));
+        assert_eq!(wait_left(1600, 1600), Duration::ZERO);
+        assert_eq!(wait_left(1600, 99_999), Duration::ZERO);
+        assert_eq!(wait_left(1_000_000, 1000), IDLE_QUIT);
+    }
+
+    #[test]
+    fn the_wait_and_the_off_switch_live_in_files() {
+        state::make_dir(&state::data_dir()).unwrap();
+
+        set_left(Some(4242));
+        assert_eq!(std::fs::read_to_string(left_file()).unwrap(), "4242");
+        assert_eq!(LEFT_UNTIL.load(Ordering::SeqCst), 4242);
+        set_left(None);
+        assert!(!left_file().exists());
+        set_left(None);
+
+        set_off(true);
+        OFF.store(false, Ordering::SeqCst);
+        restore_off();
+        assert!(off(), "off holds across a restart");
+        set_off(false);
+        restore_off();
+        assert!(!off());
+        set_off(false);
+        let _ = std::fs::remove_dir_all(state::data_dir());
+    }
+
+    #[test]
+    fn nothing_running_is_what_the_window_hears() {
+        assert_eq!(phase(), (Stream::None, None));
+    }
+}

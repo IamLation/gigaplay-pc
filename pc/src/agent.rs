@@ -1,0 +1,436 @@
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+    sync::{mpsc::UnboundedSender, watch},
+    time::{Instant, interval, sleep},
+};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+use tracing::{info, warn};
+
+use crate::{
+    VERSION, games,
+    session::{self, StartParams},
+    state::{self, State},
+    sunshine,
+    update::{self, UpdateInfo},
+};
+
+static ONLINE: AtomicBool = AtomicBool::new(false);
+static SET_UP: AtomicBool = AtomicBool::new(false);
+
+static OUT: std::sync::Mutex<Option<UnboundedSender<Message>>> = std::sync::Mutex::new(None);
+
+pub fn tell_server(message: &Value) -> bool {
+    let Ok(out) = OUT.lock() else { return false };
+    out.as_ref().is_some_and(|out| out.send(Message::text(message.to_string())).is_ok())
+}
+
+pub fn sleep_message() -> Value {
+    json!({ "t": "sleep" })
+}
+
+pub fn awake_message(on: bool) -> Value {
+    json!({ "t": "awake", "awake": on })
+}
+
+fn hello(state: &State, device_id: &str, device_key: &str, awake: bool) -> Value {
+    json!({
+        "t": "hello",
+        "id": device_id,
+        "key": device_key,
+        "v": VERSION,
+        "name": state::host_name(),
+        "sunshine": sunshine::installed(),
+        "paired": state.pairing.is_some(),
+        "pad_driver": crate::driver::service(),
+        "awake": awake,
+    })
+}
+
+pub fn online() -> bool {
+    ONLINE.load(Ordering::SeqCst)
+}
+
+pub fn set_up() -> bool {
+    SET_UP.load(Ordering::SeqCst)
+}
+
+pub fn ws_url(server: &str, path: &str) -> String {
+    let base = server.trim_end_matches('/');
+    let base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!("{base}{path}")
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "t")]
+enum FromServer {
+    #[serde(rename = "ok")]
+    Ok {
+        #[serde(default)]
+        update: Option<UpdateInfo>,
+    },
+    #[serde(rename = "start")]
+    Start(StartParams),
+    #[serde(rename = "stop")]
+    Stop {
+        s: String,
+        #[serde(default)]
+        quit: bool,
+    },
+    #[serde(rename = "update")]
+    Update(UpdateInfo),
+    #[serde(rename = "probe")]
+    Probe {
+        #[serde(default)]
+        r: Option<String>,
+    },
+    #[serde(rename = "logs")]
+    Logs {
+        #[serde(default)]
+        r: Option<String>,
+    },
+    #[serde(rename = "games")]
+    Games {
+        #[serde(default)]
+        r: Option<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+pub async fn run(mut stop: watch::Receiver<bool>) {
+    // After an update from a version that kept its state in ProgramData.
+    if let Err(err) = state::take_over() {
+        warn!("{err:#}");
+    }
+    update::cleanup();
+    if let Err(err) = crate::install::write_notices() {
+        warn!("{err:#}");
+    }
+    session::restore_off();
+    crate::awake::restore();
+    info!(version = VERSION, controller_driver = %crate::driver::service(), off = session::off(), "Gigaplay for PC started");
+    tokio::spawn(crate::local::serve(stop.clone()));
+    if let Ok(state) = State::load() {
+        tokio::spawn(async move {
+            if session::active() {
+                return;
+            }
+            // Sunshine resting until the car needs it: its settings and games wait for then.
+            if crate::demand::controlled() && !crate::demand::running() {
+                session::adopt_left_running(&state).await;
+                return;
+            }
+            let _held = crate::demand::keep(crate::demand::AFTER_ERRAND);
+            if let Err(err) = sunshine::update_settings(&state).await {
+                warn!("Sunshine's settings: {err:#}");
+            }
+            // Sunshine may be restarting after a settings change.
+            for _ in 0..10 {
+                match games::sync(&state).await {
+                    Ok(()) => break,
+                    Err(err) => {
+                        tracing::debug!("Games in Sunshine, retrying: {err:#}");
+                        sleep(Duration::from_secs(6)).await;
+                    }
+                }
+            }
+            session::adopt_left_running(&state).await;
+        });
+    }
+
+    let mut backoff = Duration::from_secs(2);
+    loop {
+        let state = match State::load() {
+            Ok(state) if state.device().is_ok() => Some(state),
+            Ok(_) => {
+                warn!("not set up yet (run the installer)");
+                None
+            }
+            Err(err) => {
+                warn!("state: {err:#}");
+                None
+            }
+        };
+
+        SET_UP.store(state.as_ref().is_some_and(|state| state.pairing.is_some()), Ordering::SeqCst);
+        if let Some(state) = state {
+            let started = Instant::now();
+            let result = tokio::select! {
+                result = connect(&state) => result,
+                _ = stop.changed() => return,
+            };
+            ONLINE.store(false, Ordering::SeqCst);
+            match result {
+                Ok(()) => info!("server connection closed"),
+                Err(err) => warn!("server connection: {err:#}"),
+            }
+            backoff = if started.elapsed() > Duration::from_secs(60) { Duration::from_secs(2) } else { (backoff * 2).min(Duration::from_secs(60)) };
+        } else {
+            backoff = Duration::from_secs(60);
+        }
+
+        tokio::select! {
+            _ = sleep(backoff) => {}
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+async fn connect(state: &State) -> Result<()> {
+    let (device_id, device_key) = state.device()?;
+    let (ws, _) = connect_async_with_config(ws_url(&state.server(), "/pc/agent").as_str(), None, true).await.context("connect")?;
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let hello = hello(state, device_id, device_key, crate::awake::wanted());
+    ws_tx.send(Message::text(hello.to_string())).await?;
+    info!("connected to the media server");
+
+    let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            if ws_tx.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    if let Ok(mut line) = OUT.lock() {
+        *line = Some(out.clone());
+    }
+
+    let mut ping = interval(Duration::from_secs(20));
+    let result = loop {
+        tokio::select! {
+            message = ws_rx.next() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(err)) => break Err(err.into()),
+                    None => break Ok(()),
+                };
+                match message {
+                    Message::Text(text) => handle(text.as_str(), state, &out).await,
+                    Message::Close(_) => break Ok(()),
+                    _ => {}
+                }
+            }
+            _ = ping.tick() => {
+                let _ = out.send(Message::Ping(Default::default()));
+            }
+        }
+    };
+    if let Ok(mut line) = OUT.lock() {
+        *line = None;
+    }
+    writer.abort();
+    result
+}
+
+async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
+    let message = match serde_json::from_str::<FromServer>(text) {
+        Ok(message) => message,
+        Err(err) => {
+            warn!("unreadable message from the server: {err}");
+            return;
+        }
+    };
+    if matches!(message, FromServer::Ok { .. }) {
+        ONLINE.store(true, Ordering::SeqCst);
+    }
+    match message {
+        FromServer::Ok { update: Some(info) } | FromServer::Update(info) => offer_update(state, info),
+        FromServer::Ok { update: None } => {}
+        FromServer::Start(params) => {
+            info!(session = %params.s, w = params.w, h = params.h, fps = params.fps, kbps = params.kbps, "the car pressed Play");
+            session::start(params, state.clone());
+        }
+        FromServer::Stop { s, quit } => session::stop(&s, quit),
+        FromServer::Probe { r } => {
+            let (state, out) = (state.clone(), out.clone());
+            tokio::spawn(async move {
+                let held = crate::demand::hold(&state, crate::demand::AFTER_ERRAND).await;
+                let mut report = probe(&state).await;
+                report["sunshine_on_demand"] = json!(crate::demand::controlled());
+                if let Err(err) = &held {
+                    report["sunshine_start"] = json!(format!("{err:#}"));
+                }
+                report["t"] = json!("probe");
+                report["r"] = json!(r);
+                let _ = out.send(Message::text(report.to_string()));
+            });
+        }
+        FromServer::Logs { r } => {
+            let out = out.clone();
+            tokio::task::spawn_blocking(move || {
+                let sunshine = sunshine::log_tail(64 * 1024).unwrap_or_else(|err| format!("couldn't read Sunshine's log: {err:#}"));
+                let report = json!({ "t": "logs", "r": r, "text": without_paths(&recent_logs(96 * 1024)), "sunshine": without_paths(&sunshine) });
+                let _ = out.send(Message::text(report.to_string()));
+            });
+        }
+        FromServer::Games { r } => {
+            let (state, out) = (state.clone(), out.clone());
+            tokio::spawn(async move {
+                // Play usually follows: Sunshine stays a while.
+                let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
+                if let Err(err) = &held {
+                    warn!("Sunshine for the car's games: {err:#}");
+                }
+                let reply = match games::list(&state).await {
+                    Ok(list) => json!({ "t": "games", "r": r, "games": list }),
+                    Err(err) => json!({ "t": "games", "r": r, "error": format!("{err:#}") }),
+                };
+                let _ = out.send(Message::text(reply.to_string()));
+            });
+        }
+        FromServer::Other => {}
+    }
+}
+
+fn offer_update(state: &State, info: UpdateInfo) {
+    if info.v == VERSION {
+        return;
+    }
+    if session::active() || session::lingering() {
+        info!(version = %info.v, "update waiting until the stream ends (or the game the car left is closed)");
+        let state = state.clone();
+        tokio::spawn(async move {
+            // Offers repeat at every reconnect: one waiter is enough.
+            static WAITING: AtomicBool = AtomicBool::new(false);
+            if WAITING.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            while session::active() || session::lingering() {
+                sleep(Duration::from_secs(5)).await;
+            }
+            WAITING.store(false, Ordering::SeqCst);
+            offer_update(&state, info);
+        });
+        return;
+    }
+    if update::recently_tried(&info.v) {
+        warn!(offered = %info.v, running = VERSION, "already switched to this version and it didn't take; not trying again for a while");
+        return;
+    }
+    let server = state.server();
+    tokio::spawn(async move {
+        if let Err(err) = update::apply(&server, &info).await {
+            warn!("update to {} failed: {err:#}", info.v);
+        }
+    });
+}
+
+async fn probe(state: &State) -> Value {
+    let mut report = json!({
+        "v": VERSION,
+        "sunshine_installed": sunshine::installed(),
+        "paired_saved": state.pairing.is_some(),
+        "session": session::active(),
+        "games": games::counts(),
+        "controller_driver": crate::driver::report(),
+    });
+    match sunshine::host(state).await {
+        Ok(host) => {
+            match host.server_info().await {
+                Ok(info) => report["paired"] = json!(info.paired),
+                Err(err) => report["server_info_error"] = json!(err.to_string()),
+            }
+            if state.pairing.is_some() {
+                match host.app_list().await {
+                    Ok(apps) => report["apps"] = json!(apps.iter().map(|a| a.title.clone()).collect::<Vec<_>>()),
+                    Err(err) => report["apps_error"] = json!(err.to_string()),
+                }
+            }
+        }
+        Err(err) => report["error"] = json!(format!("{err:#}")),
+    }
+    if let Ok(config) = sunshine::api_get(state, "/api/config").await {
+        report["close_step"] = json!(sunshine::has_our_step(&config));
+        report["sunshine_network"] = json!({
+            "bind_address": config.get("bind_address"),
+            "origin_web_ui_allowed": config.get("origin_web_ui_allowed"),
+            "upnp": config.get("upnp"),
+            "address_family": config.get("address_family"),
+        });
+    }
+    report
+}
+
+/// Local and network paths blanked, to a quote, ": " or the line's end: they can hold a
+/// person's name.
+fn without_paths(text: &str) -> String {
+    text.lines().map(blank_paths).collect::<Vec<_>>().join("\n")
+}
+
+fn blank_paths(line: &str) -> String {
+    let b = line.as_bytes();
+    let (mut out, mut copied, mut i) = (String::with_capacity(line.len()), 0, 0);
+    while i < b.len() {
+        let starts_word = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'\\');
+        let drive = b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'\\' | b'/'));
+        let network = b[i..].starts_with(br"\\");
+        if !(starts_word && (drive || network)) {
+            i += 1;
+            continue;
+        }
+        let end = (i + 2..b.len()).find(|&j| matches!(b[j], b'"' | b'\'' | b'`') || (b[j] == b':' && b.get(j + 1) == Some(&b' '))).unwrap_or(b.len());
+        out.push_str(&line[copied..i]);
+        out.push_str("<path>");
+        (copied, i) = (end, end);
+    }
+    out.push_str(&line[copied..]);
+    out
+}
+
+fn recent_logs(max: u64) -> String {
+    let dir = crate::install::logs_dir();
+    let newest = std::fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("gigaplay-pc"))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok());
+    let Some(entry) = newest else {
+        return String::new();
+    };
+    crate::win::file_tail(&entry.path(), max).unwrap_or_else(|err| format!("couldn't read the log: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_blanked_and_the_rest_kept() {
+        let text = [
+            r"ERROR write C:\Users\Jane\state.json: Access is denied.",
+            r#"opened "\\nas\games\x.exe" twice"#,
+            r#"path: "C:\\Users\\Jane""#,
+            "see https://gigaplay.app/pc and D:/Games",
+        ]
+        .join("\n");
+        let expected =
+            [r"ERROR write <path>: Access is denied.", r#"opened "<path>" twice"#, r#"path: "<path>""#, "see https://gigaplay.app/pc and <path>"].join("\n");
+        assert_eq!(without_paths(&text), expected);
+    }
+
+    #[test]
+    fn the_media_server_hears_awake_and_sleep() {
+        let hello = hello(&State::default(), "pc1", "k", true);
+        assert_eq!((hello["t"].as_str(), hello["awake"].as_bool()), (Some("hello"), Some(true)));
+        assert_eq!(sleep_message().to_string(), r#"{"t":"sleep"}"#);
+        assert_eq!(awake_message(false).to_string(), r#"{"awake":false,"t":"awake"}"#);
+        assert!(!tell_server(&sleep_message()), "not connected: nothing sent, nothing breaks");
+    }
+}

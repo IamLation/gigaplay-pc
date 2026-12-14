@@ -1,0 +1,134 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod acl;
+mod agent;
+mod api;
+mod app;
+mod art;
+mod awake;
+mod closer;
+mod demand;
+mod driver;
+mod egstore;
+mod games;
+mod glyph;
+mod install;
+mod keys;
+mod latency;
+mod local;
+mod look;
+mod pinned;
+mod session;
+mod setup;
+mod sound;
+mod state;
+mod steam;
+mod sunshine;
+mod tray;
+mod ui;
+mod update;
+mod win;
+mod winsvc;
+mod xbox;
+
+use tokio::sync::watch;
+use tracing::error;
+
+pub const VERSION: &str = env!("GIGAPLAY_VERSION");
+
+fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let default = if cfg!(feature = "bundle") { "install" } else { "app" };
+    let cmd = args.first().map(String::as_str).unwrap_or(default);
+    let quiet = args.iter().any(|a| a == "--quiet");
+    let _logs = init_logs(cmd == "run");
+
+    let result = match cmd {
+        "install" => install::as_admin(&args, ui::Mode::Install),
+        "uninstall-ui" => install::as_admin(&args, ui::Mode::Uninstall),
+        "service" => winsvc::dispatch(),
+        "run" => {
+            let (keep, stop) = watch::channel(false);
+            run_agent(stop);
+            drop(keep);
+            Ok(())
+        }
+        "setup" => setup::run(args.iter().any(|a| a == "--fresh"), quiet),
+        "app" | "code" => ui::run_app(cmd == "code", args.iter().any(|a| a == "--tray"), args.iter().any(|a| a == "--window")),
+        "repair" => install::as_admin(&args, ui::Mode::Repair),
+        // Sunshine runs these before and after each app: they must never fail.
+        "stream-sound" => {
+            sound::run();
+            driver::check_in_background();
+            Ok(())
+        }
+        "upkeep" => {
+            if let Err(err) = setup::migrate() {
+                tracing::warn!("{err:#}");
+            }
+            driver::check_and_repair();
+            Ok(())
+        }
+        "close-games" => {
+            closer::run(&args[1..]);
+            Ok(())
+        }
+        "steam-game" => steam::launch(&args[1..]),
+        "uninstall" => install::uninstall(&ui::Progress::headless()),
+        "version" => {
+            println!("{VERSION}");
+            Ok(())
+        }
+        other => Err(anyhow::anyhow!("unknown command: {other}")),
+    };
+
+    if let Err(err) = result {
+        fail(cmd, quiet, err);
+    }
+}
+
+fn fail(cmd: &str, quiet: bool, err: anyhow::Error) -> ! {
+    error!("{cmd} failed: {err:#}");
+    // The installer shows what setup --quiet prints.
+    eprintln!("{err:#}");
+    if !quiet && matches!(cmd, "setup" | "app" | "code" | "repair" | "install" | "uninstall-ui") {
+        ui::message("Gigaplay for PC", &format!("Something went wrong.\n\n{err:#}"));
+    }
+    std::process::exit(1);
+}
+
+pub fn run_agent(stop: watch::Receiver<bool>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
+    runtime.block_on(agent::run(stop));
+}
+
+fn init_logs(stdout: bool) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::{EnvFilter, fmt, prelude::*};
+
+    let filter = EnvFilter::try_from_env("GIGAPLAY_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    // No log file where the logs folder can't be made or written: only administrators and the
+    // service may.
+    let dir = install::logs_dir();
+    let appender = state::make_dir(&dir).ok().and_then(|()| {
+        tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("gigaplay-pc")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(&dir)
+            .ok()
+    });
+    let (file_layer, guard) = match appender {
+        Some(appender) => {
+            let (writer, guard) = tracing_appender::non_blocking(appender);
+            (Some(fmt::layer().with_writer(writer).with_ansi(false)), Some(guard))
+        }
+        None => (None, None),
+    };
+    let stdout_layer = stdout.then(|| fmt::layer().with_writer(std::io::stdout));
+
+    let _ = tracing_subscriber::registry().with(filter).with(file_layer).with(stdout_layer).try_init();
+    guard
+}
