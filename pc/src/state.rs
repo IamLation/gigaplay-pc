@@ -231,7 +231,7 @@ impl Link {
 }
 
 /// Into the data folder, made first if missing.
-fn write_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
+pub fn write_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let dir = data_dir();
     make_dir(&dir)?;
     put(&dir, name, &serde_json::to_vec_pretty(value)?)

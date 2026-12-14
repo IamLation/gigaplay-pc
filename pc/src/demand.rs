@@ -10,7 +10,8 @@ use crate::{session, state::State, sunshine, winsvc};
 
 pub const AFTER_PLAY: Duration = Duration::from_secs(5 * 60);
 pub const AFTER_ERRAND: Duration = Duration::from_secs(30);
-const START_WAIT: u64 = 20;
+/// Seconds Sunshine may take to start: 20-22 s on a gaming PC (14 Dec 2026), after a reboot too.
+const START_WAIT: u64 = 35;
 
 static HOLDERS: AtomicUsize = AtomicUsize::new(0);
 /// Counts every let-go: a stop waits for the last one, and nothing after it.

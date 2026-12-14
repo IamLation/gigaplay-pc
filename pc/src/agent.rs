@@ -281,16 +281,27 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
         FromServer::Games { r } => {
             let (state, out) = (state.clone(), out.clone());
             tokio::spawn(async move {
+                // Sunshine off until the car needs it takes about 20 s to start: the list last given
+                // answers at once, and the list is read again behind it while Sunshine starts.
+                let kept = (crate::demand::controlled() && !crate::demand::running()).then(games::kept).flatten();
+                if let Some(list) = &kept {
+                    let _ = out.send(Message::text(json!({ "t": "games", "r": r, "games": list }).to_string()));
+                }
                 // Play usually follows: Sunshine stays a while.
                 let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
                 if let Err(err) = &held {
                     warn!("Sunshine for the car's games: {err:#}");
                 }
                 let reply = match games::list(&state).await {
-                    Ok(list) => json!({ "t": "games", "r": r, "games": list }),
+                    Ok(list) => {
+                        games::keep(&list);
+                        json!({ "t": "games", "r": r, "games": list })
+                    }
                     Err(err) => json!({ "t": "games", "r": r, "error": format!("{err:#}") }),
                 };
-                let _ = out.send(Message::text(reply.to_string()));
+                if kept.is_none() {
+                    let _ = out.send(Message::text(reply.to_string()));
+                }
             });
         }
         FromServer::Other => {}

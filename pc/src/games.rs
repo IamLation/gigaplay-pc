@@ -12,6 +12,28 @@ use tracing::{info, warn};
 use crate::{art, egstore, state::State, steam, sunshine, win, xbox};
 
 const EPIC_URI: &str = "com.epicgames.launcher://apps/";
+/// The list last given to a car, in the data folder: answered at once while Sunshine starts.
+const KEPT: &str = "games.json";
+
+/// Keeps the list just given to a car, for the next car that asks while Sunshine is off.
+pub fn keep(list: &[Game]) {
+    if !list.is_empty()
+        && let Err(err) = crate::state::write_json(KEPT, &list)
+    {
+        warn!("keep the games list: {err:#}");
+    }
+}
+
+/// The list last given to a car, if there is one.
+pub fn kept() -> Option<Vec<Value>> {
+    kept_in(&crate::state::data_dir())
+}
+
+fn kept_in(dir: &Path) -> Option<Vec<Value>> {
+    let list: Vec<Value> = serde_json::from_slice(&fs::read(dir.join(KEPT)).ok()?).ok()?;
+    let named = |g: &Value| g.get("name").and_then(Value::as_str).is_some_and(|n| !n.is_empty());
+    (!list.is_empty() && list.iter().all(named)).then_some(list)
+}
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Game {
@@ -532,6 +554,20 @@ pub async fn list(state: &State) -> Result<Vec<Game>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kept_list() {
+        let dir = std::env::temp_dir().join(format!("gigaplay-games-list-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(kept_in(&dir).is_none(), "nothing kept yet");
+        fs::write(dir.join(KEPT), r#"[{"name":"Steam Big Picture","label":"Steam","kind":"steam"}]"#).unwrap();
+        assert_eq!(kept_in(&dir).unwrap()[0]["label"], "Steam");
+        fs::write(dir.join(KEPT), r#"[{"label":"no name"}]"#).unwrap();
+        assert!(kept_in(&dir).is_none(), "a game without its name can't be started");
+        fs::write(dir.join(KEPT), "[]").unwrap();
+        assert!(kept_in(&dir).is_none(), "an empty list isn't an answer");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn our_steam_apps() {
