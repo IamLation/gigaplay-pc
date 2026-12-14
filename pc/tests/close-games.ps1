@@ -39,7 +39,8 @@ $tool = Start-Fake (Join-Path $tools 'tool.exe')
 Start-Sleep -Seconds 3
 
 # What the service writes when the car starts an app.
-$data = Join-Path $env:ProgramData 'Gigaplay'
+$program = Join-Path $env:ProgramFiles 'Gigaplay'
+$data = Join-Path $program 'data'
 New-Item -ItemType Directory -Force $data | Out-Null
 [string][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() | Set-Content (Join-Path $data 'games-since.txt') -NoNewline -Encoding ascii
 Start-Sleep -Milliseconds 300
@@ -66,7 +67,7 @@ $run = Start-Process -FilePath $Exe -ArgumentList 'close-games', ('"' + $epic + 
 Write-Host "close-games exited with $($run.ExitCode)"
 Start-Sleep -Milliseconds 500
 
-$log = Get-ChildItem (Join-Path $data 'logs') -Filter 'gigaplay-pc*' | Sort-Object LastWriteTime | Select-Object -Last 1
+$log = Get-ChildItem (Join-Path $program 'logs') -Filter 'gigaplay-pc*' | Sort-Object LastWriteTime | Select-Object -Last 1
 Get-Content $log.FullName | Select-String 'closer'
 
 $failed = @()
