@@ -14,6 +14,10 @@
 //! stops, which closes Chrome's windows the way their X does and waits for it to exit, so it saves
 //! the person's sign-ins (Chrome writes new ones to disk only now and then: killed right after
 //! signing in, the sign-in was lost and the next drive asked again); one a page holds open is ended.
+//!
+//! The car's Chrome starts with a DevTools pipe, which `crate::probe` reads the page through.
+//! Chrome quits when that pipe closes, so `open-app` holds it until Chrome exits; without one
+//! (the pipe couldn't be made), Chrome starts as before.
 
 use std::{
     fs,
@@ -28,10 +32,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{devtools::Devtools, win};
+use crate::{devtools::Devtools, probe, win};
 
-/// Chrome starts from this process one at a time: the check's pipe ends are inheritable only
-/// while its Chrome starts.
+/// Chrome starts from this process one at a time: its pipe ends are inheritable only while it
+/// starts.
 static SPAWN: Mutex<()> = Mutex::new(());
 
 pub fn open(args: &[String]) -> Result<()> {
@@ -42,11 +46,39 @@ pub fn open(args: &[String]) -> Result<()> {
     let (chrome, profile) = ready()?;
     end_check();
     quit(&profile);
-    let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
+    let (mut child, probe) = match spawn_piped(&chrome, |reads, writes| arguments(&profile, url, Some((reads, writes)))) {
+        Ok((child, from_chrome, to_chrome)) => (child, Some(probe::start(url, from_chrome, to_chrome))),
+        Err(err) => {
+            probe::unpiped(url, &err);
+            (Command::new(&chrome).args(arguments(&profile, url, None)).spawn().with_context(|| format!("start {}", chrome.display()))?, None)
+        }
+    };
     let _ = fs::write(pid_file(), child.id().to_string());
     let _job = job::ending_with_us(&child);
     child.wait().context("wait for Chrome")?;
+    if let Some(probe) = probe {
+        probe.finish(Duration::from_secs(3));
+    }
     Ok(())
+}
+
+/// Starts Chrome with a DevTools pipe; `args` is given the numbers of the pipe ends Chrome reads
+/// and writes. → Chrome, and the ends it writes to and reads from.
+pub fn spawn_piped(chrome: &Path, args: impl FnOnce(usize, usize) -> Vec<String>) -> Result<(Child, PipeReader, PipeWriter)> {
+    let _spawning = SPAWN.lock();
+    let (from_chrome, chrome_writes) = std::io::pipe()?;
+    let (chrome_reads, to_chrome) = std::io::pipe()?;
+    for end in [chrome_reads.as_raw_handle(), chrome_writes.as_raw_handle()] {
+        inheritable(end)?;
+    }
+    let child = Command::new(chrome)
+        .args(args(chrome_reads.as_raw_handle() as usize, chrome_writes.as_raw_handle() as usize))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {}", chrome.display()))?;
+    Ok((child, from_chrome, to_chrome))
 }
 
 fn profile_dir() -> Result<PathBuf> {
@@ -122,21 +154,7 @@ pub fn headless(within: Duration) -> Result<Headless> {
     if in_use(&profile) {
         bail!("Chrome has Gigaplay's profile open");
     }
-    let _spawning = SPAWN.lock();
-    let (from_chrome, chrome_writes) = std::io::pipe()?;
-    let (chrome_reads, to_chrome) = std::io::pipe()?;
-    for end in [chrome_reads.as_raw_handle(), chrome_writes.as_raw_handle()] {
-        inheritable(end)?;
-    }
-    let args = headless_arguments(&profile, chrome_reads.as_raw_handle() as usize, chrome_writes.as_raw_handle() as usize);
-    let child = Command::new(&chrome)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("start {}", chrome.display()))?;
-    drop((chrome_reads, chrome_writes));
+    let (child, from_chrome, to_chrome) = spawn_piped(&chrome, |reads, writes| headless_arguments(&profile, reads, writes))?;
     let _ = fs::write(check_pid_file(), child.id().to_string());
     let job = job::ending_with_us(&child);
     let pid = child.id();
@@ -299,16 +317,24 @@ fn profile_arguments(profile: &Path) -> Vec<String> {
     ]
 }
 
-fn arguments(profile: &Path, url: &str) -> Vec<String> {
+/// `pipe`: the numbers of the DevTools pipe ends Chrome reads and writes.
+fn arguments(profile: &Path, url: &str, pipe: Option<(usize, usize)>) -> Vec<String> {
     let mut args = profile_arguments(profile);
-    args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into(), format!("--app={url}")]);
+    args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into()]);
+    args.extend(pipe.into_iter().flat_map(|(reads, writes)| pipe_arguments(reads, writes)));
+    args.push(format!("--app={url}"));
     args
 }
 
 fn headless_arguments(profile: &Path, reads: usize, writes: usize) -> Vec<String> {
     let mut args = profile_arguments(profile);
-    args.extend(["--headless".into(), "--remote-debugging-pipe".into(), format!("--remote-debugging-io-pipes={reads},{writes}")]);
+    args.push("--headless".into());
+    args.extend(pipe_arguments(reads, writes));
     args
+}
+
+fn pipe_arguments(reads: usize, writes: usize) -> [String; 2] {
+    ["--remote-debugging-pipe".into(), format!("--remote-debugging-io-pipes={reads},{writes}")]
 }
 
 /// With its address bar, so the person sees where they sign in.
@@ -329,7 +355,7 @@ fn acceleration_off(profile: &Path) -> Result<()> {
     fs::write(&path, serde_json::to_vec(&state)?).with_context(|| format!("write {}", path.display()))
 }
 
-fn find() -> Option<PathBuf> {
+pub fn find() -> Option<PathBuf> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     const KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe";
     let registered = [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().filter_map(|hive| win::reg_text(hive, KEY, "")).map(PathBuf::from);
@@ -426,11 +452,17 @@ mod tests {
 
     #[test]
     fn its_own_profile_without_acceleration() {
-        let args = arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/");
+        let args = arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/", Some((1204, 1208)));
         assert_eq!(args[0], r"--user-data-dir=C:\Users\x\AppData\Local\Gigaplay\Chrome");
         assert!(args.contains(&"--disable-gpu".to_string()));
         assert_eq!(args.last().unwrap(), "--app=https://www.peacocktv.com/");
         assert!(args.contains(&"--start-fullscreen".to_string()));
+        assert!(args.contains(&"--remote-debugging-pipe".to_string()) && args.contains(&"--remote-debugging-io-pipes=1204,1208".to_string()));
+        for unwanted in ["--remote-debugging-port", "--enable-automation", "--kiosk", "--test-type", "--disable-blink-features", "--headless"] {
+            assert!(!args.iter().any(|a| a.starts_with(unwanted)), "{unwanted}: Chrome as it is, its window as before");
+        }
+        let unpiped = arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/", None);
+        assert_eq!(unpiped, args.iter().filter(|a| !a.starts_with("--remote-debugging")).cloned().collect::<Vec<_>>(), "as before the pipe");
 
         let desk = desk_arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/");
         assert_eq!(desk[0], args[0], "the same profile, so the car finds the sign-in");

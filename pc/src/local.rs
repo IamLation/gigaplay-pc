@@ -42,6 +42,9 @@ pub enum Ask {
     Games,
     Logs,
     InstallUpdate,
+    /// What `open-app` found on a site (`crate::probe`), for this service's log: the person's
+    /// own programs can't write it.
+    Measured,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +52,8 @@ struct Request {
     ask: Ask,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     car: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    found: Option<String>,
 }
 
 /// A car linked to this PC, as the media server lists it: `label` and `linked` are null for a
@@ -197,12 +202,25 @@ async fn code<F: Future<Output = Result<String>>>(fetch: impl FnOnce() -> F) -> 
     code
 }
 
+/// A probe's line as it writes them: fixed words and numbers, so never an address, and one line.
+pub fn plain(found: &str) -> bool {
+    found.starts_with("app=") && found.len() <= 960 && found.chars().all(|c| c.is_ascii_alphanumeric() || " =,.-".contains(c))
+}
+
 async fn answer(line: &str) -> Status {
-    let (ask, car) = match serde_json::from_str::<Request>(line) {
-        Ok(request) => (request.ask, request.car),
+    let (ask, car, found) = match serde_json::from_str::<Request>(line) {
+        Ok(request) => (request.ask, request.car, request.found),
         Err(err) => return Status { error: Some(format!("unreadable question: {err}")), ..status() },
     };
     match ask {
+        Ask::Measured => {
+            let Some(found) = found.filter(|found| plain(found)) else { return Status { error: Some("not a measure".into()), ..status() } };
+            if found.split(' ').any(|word| word == "pipe=off") {
+                warn!("measured {found}");
+            } else {
+                info!("measured {found}");
+            }
+        }
         Ask::Code => {
             return match code(|| async { crate::api::code(&Link::load()?).await }).await {
                 Ok(code) => Status { code: Some(code), ..status() },
@@ -333,11 +351,18 @@ async fn reply(pipe: NamedPipeServer) -> Result<()> {
 /// Blocks for as long as the service takes, so never on the window's own thread. An error
 /// means the service isn't running.
 pub fn ask(ask: Ask) -> Result<Status> {
-    send(Request { ask, car: None })
+    send(Request { ask, car: None, found: None })
 }
 
 pub fn unlink(car: &str) -> Result<Status> {
-    send(Request { ask: Ask::Unlink, car: Some(car.to_string()) })
+    send(Request { ask: Ask::Unlink, car: Some(car.to_string()), found: None })
+}
+
+pub fn measured(found: &str) -> Result<()> {
+    match send(Request { ask: Ask::Measured, car: None, found: Some(found.to_string()) })?.error {
+        Some(err) => bail!(err),
+        None => Ok(()),
+    }
 }
 
 fn send(request: Request) -> Result<Status> {
@@ -416,10 +441,10 @@ mod tests {
 
     #[test]
     fn questions_and_answers_are_one_line_each() {
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None }).unwrap(), r#"{"ask":"end"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None }).unwrap(), r#"{"ask":"awake_on"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None }).unwrap(), r#"{"ask":"awake_off"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()) }).unwrap(), r#"{"ask":"unlink","car":"0d52"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None, found: None }).unwrap(), r#"{"ask":"end"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None, found: None }).unwrap(), r#"{"ask":"awake_on"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None, found: None }).unwrap(), r#"{"ask":"awake_off"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()), found: None }).unwrap(), r#"{"ask":"unlink","car":"0d52"}"#);
         let cars = Status {
             cars: Some(vec![Car { id: "a1".into(), label: None, linked: None, used: Some("2026-12-14T00:00:00.000Z".into()) }]),
             ..Default::default()
@@ -441,5 +466,27 @@ mod tests {
         assert!(offline.cars.is_none() && offline.error.is_some_and(|e| e.contains("isn't connected")), "not connected: says so");
         let unlink = runtime.block_on(answer(r#"{"ask":"unlink","car":"0d52"}"#));
         assert!(unlink.unlinked.is_none() && unlink.error.is_some());
+    }
+
+    #[test]
+    fn only_a_probes_plain_words_reach_the_log() {
+        let found = "app=peacock pipe=on looks=12 failed=0 size=1280x720 length=element,bar decoder=VpxVideoDecoder error=PipelineStatus.-3";
+        assert!(plain(found));
+        assert!(plain("app=netflix pipe=off why=start"));
+        for not in ["peacock pipe=on", "app=x url=https://www.peacocktv.com/watch", "app=x\nERROR forged", "app=x title=Mr. Robot: S1", "app=x path=C:\\Users"]
+        {
+            assert!(!plain(not), "{not}");
+        }
+        let longest = format!("app={}", "a".repeat(956));
+        assert!(plain(&longest) && !plain(&format!("{longest}a")));
+        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(longest) }).unwrap();
+        assert!(request.len() < 1024, "within the 1024 bytes the service reads of a question");
+        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(found.into()) }).unwrap();
+        assert_eq!(request, format!(r#"{{"ask":"measured","found":"{found}"}}"#));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(answer(&request)).error.is_none());
+        let refused = runtime.block_on(answer(r#"{"ask":"measured","found":"app=x url=https://a.com/"}"#));
+        assert_eq!(refused.error.as_deref(), Some("not a measure"));
+        assert!(runtime.block_on(answer(r#"{"ask":"measured"}"#)).error.is_some());
     }
 }

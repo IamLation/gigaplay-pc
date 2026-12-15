@@ -21,6 +21,7 @@ mod latency;
 mod loader;
 mod local;
 mod pinned;
+mod probe;
 mod session;
 mod setup;
 mod signins;
