@@ -1,5 +1,6 @@
 use std::{
     borrow::Cow,
+    cell::RefCell,
     ffi::c_void,
     num::NonZeroIsize,
     path::PathBuf,
@@ -109,6 +110,13 @@ static OUTBOX: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static READY: AtomicBool = AtomicBool::new(false);
 static CLOSABLE: AtomicBool = AtomicBool::new(true);
 
+type OnShow = Box<dyn Fn(bool)>;
+
+thread_local! {
+    static PAGE: RefCell<Option<wry::WebView>> = const { RefCell::new(None) };
+    static ON_SHOW: RefCell<Option<OnShow>> = const { RefCell::new(None) };
+}
+
 pub fn send(message: Value) {
     if let Ok(mut outbox) = OUTBOX.lock() {
         outbox.push(message.to_string());
@@ -201,6 +209,19 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             if CLOSABLE.load(Ordering::SeqCst) {
                 unsafe { PostQuitMessage(0) };
             }
+            0
+        }
+        WAKE => {
+            deliver();
+            0
+        }
+        SHOW => {
+            to_front(window);
+            ON_SHOW.with_borrow(|shown| {
+                if let Some(shown) = shown {
+                    shown(wparam != 0);
+                }
+            });
             0
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
@@ -334,34 +355,38 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
             bail!("WebView2 {} didn't start: {err}", runtime.version_text());
         }
     };
+    PAGE.with_borrow_mut(|page| *page = Some(webview));
+    ON_SHOW.with_borrow_mut(|shown| *shown = Some(Box::new(on_show)));
+    deliver();
     frame::attach(window);
     to_front(window);
 
     let mut message: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
-        match message.message {
-            WAKE if message.hwnd == window => {
-                let waiting = OUTBOX.lock().map(|mut outbox| std::mem::take(&mut *outbox)).unwrap_or_default();
-                for json in waiting {
-                    if let Err(err) = webview.evaluate_script(&format!("window.gigaplay&&window.gigaplay.receive({json})")) {
-                        tracing::warn!("the page: {err}");
-                    }
-                }
-            }
-            SHOW if message.hwnd == window => {
-                to_front(window);
-                on_show(message.wParam != 0);
-            }
-            _ => unsafe {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            },
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
     }
     WINDOW.store(std::ptr::null_mut(), Ordering::SeqCst);
-    drop(webview);
+    drop(ON_SHOW.with_borrow_mut(Option::take));
+    drop(PAGE.with_borrow_mut(Option::take));
     unsafe { DestroyWindow(window) };
     Ok(())
+}
+
+/// Wake-ups arrive here from any message loop, the move and size loops Windows runs while the
+/// title bar is held included.
+fn deliver() {
+    PAGE.with_borrow(|page| {
+        let Some(webview) = page else { return };
+        let waiting = OUTBOX.lock().map(|mut outbox| std::mem::take(&mut *outbox)).unwrap_or_default();
+        for json in waiting {
+            if let Err(err) = webview.evaluate_script(&format!("window.gigaplay&&window.gigaplay.receive({json})")) {
+                tracing::warn!("the page: {err}");
+            }
+        }
+    });
 }
 
 #[cfg(test)]
