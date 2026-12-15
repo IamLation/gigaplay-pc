@@ -4,9 +4,26 @@
   const q = new URLSearchParams(location.search);
   const scene = q.get('demo');
   const mode = q.get('mode') || 'app';
-  const reply = (m) => setTimeout(() => window.gigaplay.receive(m), 30);
+  const reply = (m, ms = 30) => setTimeout(() => window.gigaplay.receive(m), ms);
   const names = ['Netflix', 'YouTube TV', 'Hulu', 'Disney+', 'HBO Max', 'Prime Video', 'Peacock', 'Paramount+', 'Crunchyroll', 'Apple TV', 'Twitch', 'Spotify'];
   const ids = ['netflix', 'youtubetv', 'hulu', 'disneyplus', 'hbomax', 'primevideo', 'peacock', 'paramountplus', 'crunchyroll', 'appletv', 'twitch', 'spotify'];
+  const signedIn = { netflix: 'in', youtubetv: 'in', disneyplus: 'in', spotify: 'in' };
+  const mixed = { netflix: 'in', youtubetv: 'out', hulu: 'checking', disneyplus: 'unknown', hbomax: 'in' };
+  const services = Object.fromEntries(
+    ids.map((id) => [id, scene === 'checking' ? 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
+  );
+  const ago = (days) => {
+    const d = new Date(Date.now() - days * 864e5);
+    return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+  };
+  let cars = [
+    { id: 'a1', label: 'Tesla', linked: ago(3), used: ago(0) },
+    { id: 'a2', label: 'Chrome on Windows', linked: ago(12), used: ago(5) },
+    { id: 'a3', label: null, linked: null, used: ago(1) },
+    { id: 'older', label: null, linked: null, used: ago(26) },
+  ];
+  if (scene === 'nocars') cars = [];
+  const win = { kind: 'window', maximized: scene === 'maximized', mica: q.get('mica') === '1', hover: scene === 'maxhover' ? 'max' : null, pressed: false };
   const rows = [
     { name: 'Gigaplay’s server', value: 'Connected', tone: 'good' },
     { name: 'Sunshine', value: 'Starts when you play', tone: 'quiet' },
@@ -29,26 +46,18 @@
     playing: null,
     update: null,
   };
+  const playing = {
+    state: 'streaming',
+    pill: 'Streaming',
+    title: 'Playing in your car',
+    text: 'This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.',
+    main: { do: 'end', label: 'End stream' },
+    stream: 'playing',
+    rows: [rows[0], { name: 'Sunshine', value: 'Running', tone: 'good' }, rows[2]],
+  };
   const statuses = {
-    streaming: Object.assign({}, ready, {
-      state: 'streaming',
-      pill: 'Streaming',
-      title: 'Playing in your car',
-      text: 'This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.',
-      main: { do: 'end', label: 'End stream' },
-      stream: 'playing',
-      playing: 'Ember Road (Steam)',
-      rows: [rows[0], { name: 'Sunshine', value: 'Running', tone: 'good' }, rows[2]],
-    }),
-    netflix: Object.assign({}, ready, {
-      state: 'streaming',
-      pill: 'Streaming',
-      title: 'Playing in your car',
-      text: 'This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.',
-      main: { do: 'end', label: 'End stream' },
-      stream: 'playing',
-      playing: 'Netflix',
-    }),
+    streaming: Object.assign({}, ready, playing, { playing: 'Ember Road (Steam)' }),
+    netflix: Object.assign({}, ready, playing, { playing: 'Netflix' }),
     off: Object.assign({}, ready, { state: 'off', pill: 'Off', title: 'Gigaplay is off', text: 'Your car can’t start games on this PC until you turn it on.', main: { do: 'on', label: 'Turn on' }, switch: null }),
     broken: Object.assign({}, ready, {
       service: 'silent',
@@ -61,6 +70,12 @@
       rows: [],
       awake: null,
       auto_update: null,
+    }),
+    connecting: Object.assign({}, ready, {
+      state: 'connecting',
+      pill: 'Connecting',
+      online: false,
+      rows: [{ name: 'Gigaplay’s server', value: 'Connecting', tone: 'busy' }, rows[1], rows[2]],
     }),
     update: Object.assign({}, ready, { auto_update: false, update: '0.2.49' }),
   };
@@ -85,6 +100,12 @@
       error: 'Windows is still installing something else (Windows Update, or another program’s setup) and only does one installation at a time, so Sunshine couldn’t install. Let that finish, then run Gigaplay Setup again.',
     },
   };
+  const sendServices = () => reply({ kind: 'services', services: ids.map((id) => ({ id, state: services[id] })) }, 120);
+  const sendCars = () => {
+    if (scene === 'oldserver') reply({ kind: 'cars', cars: null }, 120);
+    else if (scene === 'carsoffline') reply({ kind: 'cars', cars: null, error: 'This PC can’t reach Gigaplay right now. Check its internet and try again.' }, 120);
+    else if (scene !== 'carswaiting') reply({ kind: 'cars', cars }, 120);
+  };
 
   window.ipc = {
     postMessage(text) {
@@ -95,14 +116,42 @@
             kind: 'hello',
             mode,
             version: '0.2.48',
-            pc: 'GAMING-PC',
+            pc: 'DESKTOP-7Q2L',
             apps: ids.map((id, i) => ({ id, name: names[i] })),
             chrome: scene !== 'nochrome',
             start_with_windows: true,
             logs: 'C:\\Program Files\\Gigaplay\\logs',
           });
+          reply(win);
           if (mode === 'app') reply(statuses[scene] || ready);
           else reply(Object.assign({ kind: 'flow' }, flows[scene] || flows.ready));
+          break;
+        case 'window':
+          if (m.act === 'maximize') {
+            win.maximized = !win.maximized;
+            reply(win);
+          }
+          break;
+        case 'services':
+          if (scene !== 'checking') sendServices();
+          break;
+        case 'sign_in':
+          reply({ kind: 'signed_in', app: m.app, error: null }, 300);
+          break;
+        case 'sign_out':
+          services[m.app] = 'out';
+          setTimeout(sendServices, 500);
+          break;
+        case 'cars':
+          sendCars();
+          break;
+        case 'unlink':
+          cars = cars.filter((car) => car.id !== m.id);
+          setTimeout(sendCars, 400);
+          break;
+        case 'unlink_all':
+          cars = [];
+          reply({ kind: 'unlinked', ok: true, text: '4 cars unlinked. Each needs a new code to connect again.' }, 300);
           break;
         case 'code':
           reply({ kind: 'code', code: '482913' });
@@ -113,14 +162,8 @@
         case 'copy':
           reply({ kind: 'copied', ok: true });
           break;
-        case 'unlink_all':
-          reply({ kind: 'unlinked', ok: true, text: '2 cars unlinked. Each needs a new code to connect again.' });
-          break;
-        case 'sign_in':
-          reply({ kind: 'signed_in', app: m.app, error: null });
-          break;
         case 'check_updates':
-          reply({ kind: 'checked', online: true, update: null, auto_update: true });
+          reply({ kind: 'checked', online: true, update: null, auto_update: true }, 400);
           break;
       }
     },
