@@ -42,6 +42,7 @@ function licenseFiles(pkg) {
   const files = named.map((f) => path.join(dir, f));
   if (pkg.license_file) files.push(path.resolve(dir, pkg.license_file));
   if (files.length) return [...new Set(files)].sort();
+  if (pkg.repository === 'https://github.com/wravery/webview2-rs') return [path.join(INSTALLER, 'licenses', 'webview2-rs.txt')];
   // A crate published without its license file: the standard text of a license it offers.
   const standard = ['Apache-2.0', 'BSL-1.0'].find((id) => (pkg.license || '').split(/[\s/()]+/).includes(id));
   if (!standard) throw new Error(`${pkg.name} ${pkg.version} has no license file`);
@@ -68,13 +69,20 @@ function notice() {
   const payload = JSON.parse(fs.readFileSync(path.join(INSTALLER, 'payload.json'), 'utf8'));
   const head = text(path.join(INSTALLER, 'notice.txt')).replaceAll('{sunshine}', payload.sunshine.version).replaceAll('{vigem}', payload.vigem.version);
   const licenses = (name) => text(path.join(INSTALLER, 'licenses', name));
-  const font = (name) => text(path.join(PC, 'res', 'fonts', name));
+  const font = (name) => text(path.join(PC, 'ui', 'fonts', name));
+  const marks = path.join(PC, 'ui', 'marks');
+  const logos = fs
+    .readdirSync(marks)
+    .sort()
+    .map((f) => /<!--\s*([\s\S]*?)\s*-->/.exec(fs.readFileSync(path.join(marks, f), 'utf8'))[1] + '\n')
+    .join('\n');
   return (
     head +
     section(`Sunshine ${payload.sunshine.version}`, licenses('Sunshine.txt')) +
     section(`ViGEmBus ${payload.vigem.version}`, licenses('ViGEmBus.txt')) +
     section('Inter', font('Inter-OFL.txt')) +
     section('JetBrains Mono', font('JetBrainsMono-OFL.txt')) +
+    section('Service logos', logos) +
     section('The Rust standard library', licenses('rust.txt')) +
     section('The MinGW-w64 runtime', licenses('mingw-w64-runtime.txt') + '\n' + licenses('winpthreads.txt')) +
     section('Rust crates', crates())

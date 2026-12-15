@@ -4,6 +4,8 @@
 //! graphics acceleration off in that profile only (with it on, Chrome draws protected video where
 //! screen capture can't see it, and the car gets black); full screen, without the address bar.
 //!
+//! `sign_in` opens the same profile at the desk; the car's Chrome closes that one first, or it would only hand it the address.
+//!
 //! It closes with the stream, gently: Sunshine runs `close-app` (the app's undo step) when the car
 //! stops, which closes Chrome's windows the way their X does and waits for it to exit, so it saves
 //! the person's sign-ins (Chrome writes new ones to disk only now and then: killed right after
@@ -26,16 +28,38 @@ pub fn open(args: &[String]) -> Result<()> {
     if !fit(url) {
         bail!("not an https address");
     }
+    let (chrome, profile) = ready()?;
+    close_by(&desk_pid_file());
+    let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
+    let _ = fs::write(pid_file(), child.id().to_string());
+    let _job = job::ending_with_us(&child);
+    child.wait().context("wait for Chrome")?;
+    Ok(())
+}
+
+fn ready() -> Result<(PathBuf, PathBuf)> {
     let chrome = find().context("Chrome isn't installed on this PC")?;
     let profile = PathBuf::from(std::env::var("LOCALAPPDATA").context("no local app data folder")?).join(r"Gigaplay\Chrome");
     fs::create_dir_all(&profile).with_context(|| format!("make {}", profile.display()))?;
     if let Err(err) = acceleration_off(&profile) {
         tracing::warn!("Chrome's own setting: {err:#}");
     }
-    let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
-    let _ = fs::write(pid_file(), child.id().to_string());
-    let _job = job::ending_with_us(&child);
-    child.wait().context("wait for Chrome")?;
+    Ok((chrome, profile))
+}
+
+pub fn installed() -> bool {
+    find().is_some()
+}
+
+pub fn sign_in(url: &str) -> Result<()> {
+    if !fit(url) {
+        bail!("not an https address");
+    }
+    let (chrome, profile) = ready()?;
+    let child = Command::new(&chrome).args(desk_arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
+    if !read_pid(&desk_pid_file()).is_some_and(is_chrome) {
+        let _ = fs::write(desk_pid_file(), child.id().to_string());
+    }
     Ok(())
 }
 
@@ -44,12 +68,32 @@ fn pid_file() -> PathBuf {
     PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(r"Gigaplay\chrome.pid")
 }
 
+fn desk_pid_file() -> PathBuf {
+    pid_file().with_file_name("chrome-desk.pid")
+}
+
+/// A noted process id may since name another program.
+fn is_chrome(pid: u32) -> bool {
+    win::processes().iter().any(|(p, name)| *p == pid && name.eq_ignore_ascii_case("chrome.exe"))
+}
+
+fn read_pid(file: &Path) -> Option<u32> {
+    fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
 /// `gigaplay-pc.exe close-app`, Sunshine's undo step when the car stops: closes the Chrome that
 /// `open-app` opened the way its windows' X does and waits for it to exit (10 s at most), so it
 /// saves its sign-ins. Never fails: Sunshine ends what is left after it.
 pub fn close() {
-    let Some(pid) = fs::read_to_string(pid_file()).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { return };
-    let _ = fs::remove_file(pid_file());
+    close_by(&pid_file());
+}
+
+fn close_by(file: &Path) {
+    let Some(pid) = read_pid(file) else { return };
+    let _ = fs::remove_file(file);
+    if !is_chrome(pid) {
+        return;
+    }
     let Some(process) = process::open(pid) else { return };
     let mut asked = 0;
     win::each_window(|window| {
@@ -101,7 +145,7 @@ fn fit(url: &str) -> bool {
     url.starts_with("https://") && url.len() > "https://".len() && url.len() <= 500 && !url.chars().any(|c| c.is_control() || c == '"' || c == ' ')
 }
 
-fn arguments(profile: &Path, url: &str) -> Vec<String> {
+fn profile_arguments(profile: &Path) -> Vec<String> {
     vec![
         format!("--user-data-dir={}", profile.display()),
         "--disable-gpu".into(),
@@ -109,10 +153,20 @@ fn arguments(profile: &Path, url: &str) -> Vec<String> {
         "--no-default-browser-check".into(),
         "--disable-session-crashed-bubble".into(),
         "--hide-crash-restore-bubble".into(),
-        "--autoplay-policy=no-user-gesture-required".into(),
-        "--start-fullscreen".into(),
-        format!("--app={url}"),
     ]
+}
+
+fn arguments(profile: &Path, url: &str) -> Vec<String> {
+    let mut args = profile_arguments(profile);
+    args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into(), format!("--app={url}")]);
+    args
+}
+
+/// With its address bar, so the person sees where they sign in.
+fn desk_arguments(profile: &Path, url: &str) -> Vec<String> {
+    let mut args = profile_arguments(profile);
+    args.extend(["--new-window".into(), url.to_string()]);
+    args
 }
 
 /// The profile's own "Use graphics acceleration when available", off (Chrome reads it at start).
@@ -197,6 +251,13 @@ mod tests {
         assert_eq!(args[0], r"--user-data-dir=C:\Users\x\AppData\Local\Gigaplay\Chrome");
         assert!(args.contains(&"--disable-gpu".to_string()));
         assert_eq!(args.last().unwrap(), "--app=https://www.peacocktv.com/");
+        assert!(args.contains(&"--start-fullscreen".to_string()));
+
+        let desk = desk_arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/");
+        assert_eq!(desk[0], args[0], "the same profile, so the car finds the sign-in");
+        assert!(desk.contains(&"--disable-gpu".to_string()));
+        assert!(!desk.iter().any(|a| a == "--start-fullscreen" || a.starts_with("--app=")), "a normal window: {desk:?}");
+        assert_eq!(desk.last().unwrap(), "https://www.peacocktv.com/");
 
         let dir = std::env::temp_dir().join(format!("gigaplay-chrome-profile-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

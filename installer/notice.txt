@@ -12,10 +12,11 @@ The source of each release is at https://github.com/IamLation/gigaplay-pc, under
 its version.
 
 Built into the program: moonlight-common-rust by MrCreativ3001 (GPL-3.0-or-later), the
-other Rust crates listed below, the Rust standard library, the MinGW-w64 runtime, and the
-typefaces Inter and JetBrains Mono (SIL Open Font License 1.1). Its latency measure and
-video gate (pc/src/latency.rs, pc/src/session.rs) are based on moonlight-web-stream by
-MrCreativ3001 (GPL-3.0-or-later).
+other Rust crates listed below, the Rust standard library, the MinGW-w64 runtime, the
+typefaces Inter and JetBrains Mono (SIL Open Font License 1.1), and the streaming services'
+logos (public domain or CC0, each source below). Its latency measure and video gate
+(pc/src/latency.rs, pc/src/session.rs) are based on moonlight-web-stream by MrCreativ3001
+(GPL-3.0-or-later).
 
 Installed alongside it, unmodified, each under its own license:
 

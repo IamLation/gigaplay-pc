@@ -341,6 +341,7 @@ pub fn uninstall(progress: &Progress) -> Result<()> {
     win::reg_delete_value(HKEY_LOCAL_MACHINE, crate::app::RUN_KEY, crate::app::RUN_NAME);
     // And this account's own entry (`app::start_at_sign_in`).
     win::reg_delete_value(HKEY_CURRENT_USER, crate::app::RUN_KEY, crate::app::RUN_NAME);
+    win::reg_delete_key(HKEY_CURRENT_USER, crate::app::CHOICE_KEY);
     state::remove_old_data_dir();
     if install_dir().join(EXE).exists() {
         remove_folder(&install_dir());

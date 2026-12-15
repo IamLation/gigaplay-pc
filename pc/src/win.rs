@@ -13,8 +13,8 @@ use windows_sys::{
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
             Registry::{
-                HKEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey,
-                RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
+                HKEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_ROUTINE_FLAGS, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
+                RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
             },
             Threading::CREATE_NO_WINDOW,
         },
@@ -157,7 +157,6 @@ pub fn reg_set_text(hive: HKEY, key: &str, name: &str, text: &str) -> Result<()>
     reg_set(hive, key, name, REG_SZ, &bytes)
 }
 
-#[cfg(any(feature = "bundle", test))]
 pub fn reg_set_number(hive: HKEY, key: &str, name: &str, number: u32) -> Result<()> {
     reg_set(hive, key, name, windows_sys::Win32::System::Registry::REG_DWORD, &number.to_le_bytes())
 }
@@ -192,15 +191,64 @@ pub fn reg_has(hive: HKEY, key: &str, name: &str) -> bool {
 }
 
 pub fn reg_text(hive: HKEY, key: &str, name: &str) -> Option<String> {
+    reg_text_in_view(hive, key, name, 0)
+}
+
+/// In one registry view: `RRF_SUBKEY_WOW6432KEY` (WOW6432Node) or `RRF_SUBKEY_WOW6464KEY`, or 0.
+pub fn reg_text_in_view(hive: HKEY, key: &str, name: &str, view: REG_ROUTINE_FLAGS) -> Option<String> {
     let mut buffer = vec![0u16; 2048];
     let mut size = (buffer.len() * 2) as u32;
-    let found =
-        unsafe { RegGetValueW(hive, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut size) };
+    let found = unsafe {
+        RegGetValueW(hive, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_SZ | view, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut size)
+    };
     if found != ERROR_SUCCESS {
         return None;
     }
     let text = String::from_utf16_lossy(&buffer[..(size as usize / 2).min(buffer.len())]).trim_end_matches('\0').to_string();
     (!text.is_empty()).then_some(text)
+}
+
+pub fn reg_bytes(hive: HKEY, key: &str, name: &str) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; 256];
+    let mut size = buffer.len() as u32;
+    let found =
+        unsafe { RegGetValueW(hive, wide(key).as_ptr(), wide(name).as_ptr(), RRF_RT_REG_BINARY, std::ptr::null_mut(), buffer.as_mut_ptr().cast(), &mut size) };
+    (found == ERROR_SUCCESS).then(|| {
+        buffer.truncate(size as usize);
+        buffer
+    })
+}
+
+/// Opens an address in the default browser, or a folder or file as Explorer does.
+pub fn open(target: impl AsRef<OsStr>) -> Result<()> {
+    shell_execute("open", target, "", windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL)
+}
+
+/// Puts text on the clipboard.
+pub fn copy_text(text: &str) -> Result<()> {
+    use windows_sys::Win32::System::{
+        DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+    let units = wide(text);
+    unsafe {
+        ensure!(OpenClipboard(std::ptr::null_mut()) != 0, "the clipboard is busy");
+        EmptyClipboard();
+        let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2);
+        let locked = if memory.is_null() { std::ptr::null_mut() } else { GlobalLock(memory) as *mut u16 };
+        let placed = !locked.is_null() && {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), locked, units.len());
+            GlobalUnlock(memory);
+            !SetClipboardData(CF_UNICODETEXT, memory).is_null()
+        };
+        if !placed && !memory.is_null() {
+            windows_sys::Win32::Foundation::GlobalFree(memory);
+        }
+        CloseClipboard();
+        ensure!(placed, "couldn't put the code on the clipboard");
+    }
+    Ok(())
 }
 
 pub fn reg_number(hive: HKEY, key: &str, name: &str) -> Option<u32> {

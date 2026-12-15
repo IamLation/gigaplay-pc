@@ -6,18 +6,18 @@ mod api;
 mod app;
 mod art;
 mod awake;
+mod bridge;
 mod chrome;
 mod closer;
 mod demand;
 mod driver;
 mod egstore;
 mod games;
-mod glyph;
 mod install;
 mod keys;
 mod latency;
+mod loader;
 mod local;
-mod look;
 mod pinned;
 mod session;
 mod setup;
@@ -29,6 +29,7 @@ mod tray;
 mod ui;
 mod update;
 mod win;
+mod window;
 mod winsvc;
 mod xbox;
 
@@ -57,7 +58,10 @@ fn main() {
             Ok(())
         }
         "setup" => setup::run(args.iter().any(|a| a == "--fresh"), quiet),
-        "app" | "code" => ui::run_app(cmd == "code", args.iter().any(|a| a == "--tray"), args.iter().any(|a| a == "--window")),
+        "app" | "code" => {
+            let has = |flag: &str| args.iter().any(|a| a == flag);
+            ui::run_app(cmd == "code", has("--tray"), has("--window"), has("--restarted"))
+        }
         "repair" => install::as_admin(&args, ui::Mode::Repair),
         // Sunshine runs these before and after each app: they must never fail.
         "stream-sound" => {

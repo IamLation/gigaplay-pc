@@ -158,7 +158,7 @@ pub fn view(seen: &Seen) -> View {
             Tone::Good,
             Sign::Playing,
             "Playing in your car",
-            "This PC’s screen is at the car’s size while the game plays. Ending it here closes the game and puts the screen back.".into(),
+            "This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.".into(),
             Some((Act::Ask(Ask::End), "End stream")),
             Some(off),
             "Gigaplay: playing in your car",
@@ -195,7 +195,7 @@ pub fn view(seen: &Seen) -> View {
             "Gigaplay: connecting",
         )
     } else {
-        (Tone::Good, Sign::Ready, "Ready for your car", "In the car, open gigaplay.app and tap Games.".into(), None, Some(off), "Gigaplay: ready for your car")
+        (Tone::Good, Sign::Ready, "Ready for your car", "In the car, open gigaplay.app and tap PC.".into(), None, Some(off), "Gigaplay: ready for your car")
     };
     View { tone, sign, title, text, main, switch, rows: rows(s), tip }
 }
@@ -206,7 +206,7 @@ pub struct Link {
 }
 
 impl Link {
-    pub fn start(open: bool, changed: impl Fn() + Send + 'static) -> Link {
+    pub fn start(open: bool, changed: impl Fn(&Seen) + Send + 'static) -> Link {
         let seen = Arc::new(Mutex::new(Seen::Waiting));
         let (asks, asked) = mpsc::channel();
         let theirs = seen.clone();
@@ -232,11 +232,11 @@ impl Link {
                 }
                 let new = theirs.lock().map(|mut seen| {
                     let new = *seen != now;
-                    *seen = now;
+                    seen.clone_from(&now);
                     new
                 });
                 if new.unwrap_or(true) {
-                    changed();
+                    changed(&now);
                 }
                 let wait = Duration::from_secs(if open { 1 } else { 10 });
                 ask = match asked.recv_timeout(wait) {
@@ -273,7 +273,7 @@ fn restart() -> ! {
     // The next copy looks for this one's icon window.
     std::thread::sleep(Duration::from_millis(400));
     if let Some(exe) = installed_program() {
-        let _ = Command::new(exe).args(["app", "--tray"]).spawn();
+        let _ = Command::new(exe).args(["app", "--tray", "--restarted"]).spawn();
     }
     std::process::exit(0);
 }
@@ -289,10 +289,63 @@ pub fn run_command(exe: &std::path::Path) -> String {
     format!("\"{}\" app --tray", exe.display())
 }
 
+/// Windows' own Startup switch: an odd first byte means turned off.
+const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+/// The installer's Run entry is every account's, so an account's "off" is kept here and read at sign-in.
+pub const CHOICE_KEY: &str = r"Software\Gigaplay";
+const CHOICE_NAME: &str = "StartWithWindows";
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+struct Startup {
+    chosen_off: bool,
+    machine: Option<bool>,
+    user: Option<bool>,
+}
+
+impl Startup {
+    fn starts(self) -> bool {
+        !self.chosen_off && (self.machine == Some(true) || self.user == Some(true))
+    }
+}
+
+fn approved(value: Option<Vec<u8>>) -> bool {
+    value.and_then(|bytes| bytes.first().copied()).is_none_or(|first| first & 1 == 0)
+}
+
+fn startup() -> Startup {
+    let entry = |hive| win::reg_has(hive, RUN_KEY, RUN_NAME).then(|| approved(win::reg_bytes(hive, APPROVED_KEY, RUN_NAME)));
+    Startup { chosen_off: !sign_in_wanted(), machine: entry(HKEY_LOCAL_MACHINE), user: entry(HKEY_CURRENT_USER) }
+}
+
+pub fn starts_with_windows() -> bool {
+    startup().starts()
+}
+
+pub fn sign_in_wanted() -> bool {
+    win::reg_number(HKEY_CURRENT_USER, CHOICE_KEY, CHOICE_NAME) != Some(0)
+}
+
+pub fn set_start_with_windows(on: bool) -> anyhow::Result<()> {
+    win::reg_set_number(HKEY_CURRENT_USER, CHOICE_KEY, CHOICE_NAME, on as u32)?;
+    if !on {
+        win::reg_delete_value(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME);
+        return Ok(());
+    }
+    win::reg_delete_value(HKEY_CURRENT_USER, APPROVED_KEY, RUN_NAME);
+    if !startup().starts() {
+        let exe = installed_program().ok_or_else(|| anyhow::anyhow!("this program's folder is unknown"))?;
+        win::reg_set_text(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, &run_command(&exe))?;
+    }
+    Ok(())
+}
+
 /// For a PC that got the icon as an update: added for whoever opens the window, unless
 /// an entry exists. Windows' own Startup switch turns an entry off without removing it,
 /// so this never argues with that choice. Only for the installed program.
 pub fn start_at_sign_in() {
+    if !sign_in_wanted() {
+        return;
+    }
     let installed = crate::install::install_dir().join(crate::install::EXE);
     if !std::env::current_exe().is_ok_and(|exe| exe.to_string_lossy().eq_ignore_ascii_case(&installed.to_string_lossy())) {
         return;
@@ -371,6 +424,21 @@ mod tests {
         assert_eq!(minutes(60), "about a minute");
         assert_eq!(minutes(59), "under a minute");
         assert_eq!(minutes(0), "under a minute");
+    }
+
+    #[test]
+    fn start_with_windows_reads_every_entry_and_the_choice() {
+        assert!(approved(None), "no value: Windows never switched it");
+        assert!(approved(Some(vec![2, 0, 0, 0])) && approved(Some(vec![6])));
+        assert!(!approved(Some(vec![3, 0, 0, 0])) && !approved(Some(vec![7])));
+        assert!(approved(Some(Vec::new())));
+
+        let machine = Startup { machine: Some(true), ..Default::default() };
+        assert!(machine.starts());
+        assert!(!Startup { chosen_off: true, ..machine }.starts(), "this account said no");
+        assert!(!Startup { machine: Some(false), ..machine }.starts(), "Windows' switch said no");
+        assert!(Startup { machine: Some(false), user: Some(true), ..machine }.starts());
+        assert!(!Startup::default().starts(), "no entry at all");
     }
 
     #[test]
