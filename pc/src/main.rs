@@ -20,6 +20,8 @@ mod keys;
 mod latency;
 mod loader;
 mod local;
+mod page;
+mod pagepipe;
 mod pinned;
 mod probe;
 mod session;

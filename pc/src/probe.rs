@@ -8,12 +8,12 @@
 //! `Runtime.enable` is never called; nothing is clicked, filled or hidden. What it finds goes to
 //! the service's log (`crate::local`) as fixed words and numbers under the app's catalog id: never
 //! a title, an address or other text of the page. A line when something new is found, at most
-//! every 10 s, and one when Chrome closes.
+//! every 10 s, and one when Chrome closes. `crate::page`, which holds the pipe for the car's
+//! player, looks every `EVERY` and hands it what Chrome says.
 
 use std::{
     collections::HashSet,
-    io::{PipeReader, PipeWriter, Write},
-    sync::mpsc,
+    io::Write,
     time::{Duration, Instant},
 };
 
@@ -24,54 +24,25 @@ use serde_json::{Value, json};
 use crate::devtools::Live;
 
 const SCRIPT: &str = include_str!("probe.js");
-const EVERY: Duration = Duration::from_secs(2);
+pub const EVERY: Duration = Duration::from_secs(2);
 const TELL_EVERY: Duration = Duration::from_secs(10);
-const PAGE_WITHIN: Duration = Duration::from_secs(30);
+pub const PAGE_WITHIN: Duration = Duration::from_secs(30);
 /// Frames of other sites looked at, at most: a page's ads are frames too.
 const FRAMES: usize = 12;
 /// The length ladder's rungs, in order (`Found::length`).
 const RUNGS: [&str; 4] = ["element", "seekable", "bar", "label"];
-
-/// One stream's probe. Chrome quits when its pipe closes, so the end Chrome reads from stays
-/// open here until Chrome has exited, whatever becomes of the probe.
-pub struct Probe {
-    _to_chrome: PipeWriter,
-    done: mpsc::Receiver<()>,
-}
-
-impl Probe {
-    /// Once Chrome has exited: waits at most `within` for the probe's last line.
-    pub fn finish(self, within: Duration) {
-        let _ = self.done.recv_timeout(within);
-    }
-}
-
-pub fn start(url: &str, from_chrome: PipeReader, to_chrome: PipeWriter) -> Probe {
-    let app = app_of(url);
-    let (running, done) = mpsc::channel::<()>();
-    match to_chrome.try_clone() {
-        Ok(to) => {
-            std::thread::spawn(move || {
-                run(app, Live::new(from_chrome, to), EVERY, &mut tell);
-                drop(running);
-            });
-        }
-        Err(err) => off(app, "pipe", &err.into()),
-    }
-    Probe { _to_chrome: to_chrome, done }
-}
 
 /// Chrome started without the pipe, as it did before it had one.
 pub fn unpiped(url: &str, err: &anyhow::Error) {
     off(app_of(url), "start", err);
 }
 
-fn off(app: &str, why: &str, err: &anyhow::Error) {
+pub fn off(app: &str, why: &str, err: &anyhow::Error) {
     tracing::warn!("Chrome without its DevTools pipe: {err:#}");
     tell(&format!("app={app} pipe=off why={why}"));
 }
 
-fn tell(found: &str) {
+pub fn tell(found: &str) {
     if let Err(err) = crate::local::measured(found) {
         tracing::info!("measured {found} ({err:#})");
     }
@@ -79,7 +50,7 @@ fn tell(found: &str) {
 
 /// The car's catalog id of the site `open-app` opened, by its address's host; "other" for any
 /// other site.
-fn app_of(url: &str) -> &'static str {
+pub fn app_of(url: &str) -> &'static str {
     let asked = host(url);
     crate::bridge::CATALOG
         .iter()
@@ -111,45 +82,66 @@ impl Frame {
     }
 }
 
-fn run<W: Write>(app: &str, mut chrome: Live<W>, every: Duration, tell: &mut dyn FnMut(&str)) {
-    let mut frames = match attach(&mut chrome, PAGE_WITHIN) {
-        Ok(page) => vec![page],
-        Err(_) => return tell(&format!("app={app} pipe=off why=page")),
-    };
-    let (mut found, mut players) = (Found::default(), HashSet::new());
-    let (mut looks, mut failed) = (0, 0);
-    tell(&found.line(app, looks, failed, false));
-    let (mut told, mut told_at, mut due) = (found.clone(), Instant::now(), Instant::now());
-    loop {
-        if Instant::now() >= due {
-            if frames.iter().all(|frame| frame.iframe)
-                && let Ok(page) = attach(&mut chrome, Duration::ZERO)
-            {
-                frames.insert(0, page);
-            }
-            for frame in &mut frames {
-                looks += 1;
-                match look(&mut chrome, frame) {
-                    Ok(seen) => note(frame, &seen, &mut found),
-                    Err(_) => failed += 1,
-                }
-            }
-            if found != told && told_at.elapsed() >= TELL_EVERY {
-                tell(&found.line(app, looks, failed, false));
-                (told, told_at) = (found.clone(), Instant::now());
-            }
-            due = Instant::now() + every;
-        }
-        match chrome.event(due.saturating_duration_since(Instant::now())) {
-            Ok(Some(event)) => heard(&mut chrome, &mut frames, &mut found, &mut players, &event),
-            Ok(None) => {}
-            Err(_) => break,
-        }
-    }
-    tell(&found.line(app, looks, failed, true));
+/// One stream's measures: its frames (the page's, then those of other sites in it), and all they
+/// showed.
+pub struct Measure {
+    app: &'static str,
+    frames: Vec<Frame>,
+    found: Found,
+    players: HashSet<String>,
+    looks: u32,
+    failed: u32,
+    told: Found,
+    told_at: Instant,
 }
 
-fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<Frame> {
+impl Measure {
+    /// `page`: the page's session (`attach`).
+    pub fn new(app: &'static str, page: &str) -> Self {
+        Self {
+            app,
+            frames: vec![Frame::new(page, false)],
+            found: Found::default(),
+            players: HashSet::new(),
+            looks: 0,
+            failed: 0,
+            told: Found::default(),
+            told_at: Instant::now(),
+        }
+    }
+
+    /// The page again, attached after its session was lost.
+    pub fn page(&mut self, page: &str) {
+        if self.frames.iter().all(|frame| frame.iframe) {
+            self.frames.insert(0, Frame::new(page, false));
+        }
+    }
+
+    pub fn look<W: Write>(&mut self, chrome: &mut Live<W>, tell: &mut dyn FnMut(&str)) {
+        for frame in &mut self.frames {
+            self.looks += 1;
+            match look(chrome, frame) {
+                Ok(seen) => note(frame, &seen, &mut self.found),
+                Err(_) => self.failed += 1,
+            }
+        }
+        if self.found != self.told && self.told_at.elapsed() >= TELL_EVERY {
+            tell(&self.line(false));
+            (self.told, self.told_at) = (self.found.clone(), Instant::now());
+        }
+    }
+
+    pub fn heard<W: Write>(&mut self, chrome: &mut Live<W>, event: &Value) {
+        heard(chrome, &mut self.frames, &mut self.found, &mut self.players, event);
+    }
+
+    pub fn line(&self, closed: bool) -> String {
+        self.found.line(self.app, self.looks, self.failed, closed)
+    }
+}
+
+/// The page's session, its Media domain on and the frames of other sites in it attached.
+pub fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<String> {
     let until = Instant::now() + within;
     let page = loop {
         let targets = chrome.call::<Value>(None, "Target.getTargets", json!({}));
@@ -166,7 +158,7 @@ fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<Frame> {
     let attached: Value = chrome.call(None, "Target.attachToTarget", json!({ "targetId": page, "flatten": true }))?;
     let session = attached["sessionId"].as_str().context("no session")?;
     watch(chrome, session);
-    Ok(Frame::new(session, false))
+    Ok(session.to_string())
 }
 
 /// The Media domain's reports, and the frames of other sites inside, each in a session of its own.
@@ -512,7 +504,7 @@ impl Found {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, PipeWriter};
 
     use super::*;
 
@@ -740,7 +732,7 @@ mod tests {
         });
         let (live, calls) = chrome(answers, 6);
         let mut told = Vec::new();
-        run("peacock", live, Duration::from_millis(10), &mut |line| told.push(line.to_string()));
+        crate::page::run("peacock", live, &crate::page::Car::none(), Duration::from_millis(10), &mut |line| told.push(line.to_string()));
         let calls = calls.join().unwrap();
 
         assert_eq!(told.len(), 2, "{told:?}");
@@ -786,7 +778,9 @@ mod tests {
         let (_chrome_reads, to_chrome) = std::io::pipe().unwrap();
         drop(chrome_writes);
         let mut told = Vec::new();
-        run("netflix", Live::new(from_chrome, to_chrome), Duration::from_millis(10), &mut |line| told.push(line.to_string()));
+        crate::page::run("netflix", Live::new(from_chrome, to_chrome), &crate::page::Car::none(), Duration::from_millis(10), &mut |line| {
+            told.push(line.to_string())
+        });
         assert_eq!(told, ["app=netflix pipe=off why=page"]);
     }
 
@@ -867,7 +861,7 @@ film.play();
         let live = Live::new(from_chrome, to_chrome.try_clone().unwrap());
         let probing = std::thread::spawn(move || {
             let mut told = Vec::new();
-            run("other", live, Duration::from_millis(1200), &mut |line| told.push(line.to_string()));
+            crate::page::run("other", live, &crate::page::Car::none(), Duration::from_millis(1200), &mut |line| told.push(line.to_string()));
             told
         });
         std::thread::sleep(Duration::from_secs(20));

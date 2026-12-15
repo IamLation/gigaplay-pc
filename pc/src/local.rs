@@ -281,7 +281,7 @@ fn who() -> &'static str {
     })
 }
 
-fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
+pub fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     let descriptor = crate::acl::Descriptor::new(who())?;
     let mut attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: 0 };

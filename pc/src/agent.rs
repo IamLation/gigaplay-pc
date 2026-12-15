@@ -183,6 +183,7 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
     crate::awake::restore();
     info!(version = VERSION, controller_driver = %crate::driver::service(), off = session::off(), "Gigaplay for PC started");
     tokio::spawn(crate::local::serve(stop.clone()));
+    tokio::spawn(crate::pagepipe::serve(stop.clone()));
     if let Ok(state) = State::load() {
         tokio::spawn(async move {
             if session::active() {

@@ -16,7 +16,9 @@ other Rust crates listed below, the Rust standard library, the MinGW-w64 runtime
 typefaces Inter and JetBrains Mono (SIL Open Font License 1.1), and the streaming services'
 logos (public domain or CC0, each source below). Its latency measure and video gate
 (pc/src/latency.rs, pc/src/session.rs) are based on moonlight-web-stream by MrCreativ3001
-(GPL-3.0-or-later).
+(GPL-3.0-or-later). The way its page bridge lays a film over the page (pc/src/page.js) is
+adapted from TesFlix (https://github.com/TesFlix/tesflix, lib/netflix.js), used with its
+author's permission.
 
 Installed alongside it, unmodified, each under its own license:
 

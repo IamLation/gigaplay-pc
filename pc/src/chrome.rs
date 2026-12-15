@@ -15,9 +15,9 @@
 //! the person's sign-ins (Chrome writes new ones to disk only now and then: killed right after
 //! signing in, the sign-in was lost and the next drive asked again); one a page holds open is ended.
 //!
-//! The car's Chrome starts with a DevTools pipe, which `crate::probe` reads the page through.
-//! Chrome quits when that pipe closes, so `open-app` holds it until Chrome exits; without one
-//! (the pipe couldn't be made), Chrome starts as before.
+//! The car's Chrome starts with a DevTools pipe, which `crate::page` reads and drives the page
+//! through for the car's player. Chrome quits when that pipe closes, so `open-app` holds it until
+//! Chrome exits; without one (the pipe couldn't be made), Chrome starts as before.
 
 use std::{
     fs,
@@ -32,7 +32,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::{devtools::Devtools, probe, win};
+use crate::{devtools::Devtools, page, probe, win};
 
 /// Chrome starts from this process one at a time: its pipe ends are inheritable only while it
 /// starts.
@@ -46,8 +46,8 @@ pub fn open(args: &[String]) -> Result<()> {
     let (chrome, profile) = ready()?;
     end_check();
     quit(&profile);
-    let (mut child, probe) = match spawn_piped(&chrome, |reads, writes| arguments(&profile, url, Some((reads, writes)))) {
-        Ok((child, from_chrome, to_chrome)) => (child, Some(probe::start(url, from_chrome, to_chrome))),
+    let (mut child, bridge) = match spawn_piped(&chrome, |reads, writes| arguments(&profile, url, Some((reads, writes)))) {
+        Ok((child, from_chrome, to_chrome)) => (child, Some(page::start(url, from_chrome, to_chrome))),
         Err(err) => {
             probe::unpiped(url, &err);
             (Command::new(&chrome).args(arguments(&profile, url, None)).spawn().with_context(|| format!("start {}", chrome.display()))?, None)
@@ -56,8 +56,8 @@ pub fn open(args: &[String]) -> Result<()> {
     let _ = fs::write(pid_file(), child.id().to_string());
     let _job = job::ending_with_us(&child);
     child.wait().context("wait for Chrome")?;
-    if let Some(probe) = probe {
-        probe.finish(Duration::from_secs(3));
+    if let Some(bridge) = bridge {
+        bridge.finish(Duration::from_secs(3));
     }
     Ok(())
 }

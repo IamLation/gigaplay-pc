@@ -57,8 +57,9 @@ use crate::{
 // car to PC:  3 pad [3][index][buttons u32 LE, bit n = Gamepad button n][left trigger u8]
 //             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 mouse.
 // Text (JSON), PC to car: ready, rtt, end {reason}, closing, quality {kbps, seamless?},
-//             switch {kbps} (the next frame is the new stream's keyframe).
-// car to PC:  idr, stop {quit}, close_game, pads, osk; from a phone: type {back, s}, keys {vk}.
+//             switch {kbps} (the next frame is the new stream's keyframe); page (an app's page,
+//             crate::page).
+// car to PC:  idr, stop {quit}, close_game, pads, osk, page; from a phone: type {back, s}, keys {vk}.
 const VIDEO: u8 = 1;
 const AUDIO: u8 = 2;
 const PAD: u8 = 3;
@@ -542,6 +543,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
             return Err(err);
         }
     };
+    let page = crate::pagepipe::car_on(&out);
     let mut adapt = Adapt::new(params.kbps, params.max.unwrap_or(params.kbps));
     // The first start is tried once; a resume, up to four times.
     let mut tries = 1;
@@ -607,6 +609,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
         }
     };
 
+    drop(page);
     drop(out);
     let _ = tokio::time::timeout(Duration::from_secs(5), writer).await;
     result
@@ -743,6 +746,8 @@ enum FromCar {
     },
     #[serde(rename = "keys")]
     Keys { vk: Vec<u16> },
+    #[serde(rename = "page")]
+    Page,
     #[serde(other)]
     Other,
 }
@@ -1204,6 +1209,7 @@ where
                         Ok(FromCar::Keys { vk }) if !vk.is_empty() && vk.len() <= 4 && vk.iter().all(|&k| keys::phone_key(k)) => {
                             keys::press(&mut feeds.main.stream, &vk);
                         }
+                        Ok(FromCar::Page) => crate::pagepipe::from_car(text.as_str()),
                         _ => {}
                     },
                     Message::Close(_) => {
@@ -1418,6 +1424,13 @@ mod tests {
         assert!(!off());
         set_off(false);
         let _ = std::fs::remove_dir_all(state::data_dir());
+    }
+
+    #[test]
+    fn an_apps_page_messages_are_read_as_page_whatever_they_hold() {
+        let page = serde_json::from_str::<FromCar>(r#"{"t":"page","v":1,"do":"seek","to":61.5,"quit":true}"#);
+        assert!(matches!(page, Ok(FromCar::Page)));
+        assert!(matches!(serde_json::from_str::<FromCar>(r#"{"t":"later","x":1}"#), Ok(FromCar::Other)));
     }
 
     #[test]
