@@ -82,6 +82,28 @@ pub fn wait_for_yes(info: UpdateInfo) {
     }
 }
 
+pub fn install_waiting() {
+    let Some(info) = WAITING.lock().ok().and_then(|mut w| w.take()) else { return };
+    info!(version = %info.v, "installing the waiting update, as asked in the window");
+    tokio::spawn(async move {
+        if let Err(err) = apply(&info).await {
+            tracing::warn!("update to {} failed: {err:#}", info.v);
+        }
+    });
+}
+
+static OFFERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn note_offered(version: &str) {
+    if let Ok(mut offered) = OFFERED.lock() {
+        *offered = Some(version.to_string());
+    }
+}
+
+pub fn pending() -> Option<String> {
+    OFFERED.lock().ok()?.clone().filter(|offered| newer(offered, crate::VERSION))
+}
+
 /// A release version ("0.2.47", nothing after it) newer than this program's.
 fn newer(offered: &str, running: &str) -> bool {
     let release = |v: &str| -> Option<Vec<u64>> {
@@ -160,6 +182,14 @@ mod tests {
         for not_a_release in ["0.2.48-test.1", "0.2", "0.2.48.1", "v0.2.48", "0.2.x", "", "0.2.48 "] {
             assert!(!newer(not_a_release, "0.2.46"), "{not_a_release:?}");
         }
+    }
+
+    #[test]
+    fn an_offered_release_is_pending_until_it_runs() {
+        note_offered("999.0.0");
+        assert_eq!(pending().as_deref(), Some("999.0.0"));
+        note_offered("999.0.0-test.1");
+        assert_eq!(pending(), None, "not a release");
     }
 
     #[test]

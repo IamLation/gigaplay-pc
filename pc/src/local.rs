@@ -35,6 +35,9 @@ pub enum Ask {
     UpdatesOff,
     /// Ends every car's link to this PC (the media server's unlink_all).
     UnlinkAll,
+    Games,
+    Logs,
+    InstallUpdate,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +101,14 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playing: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub games: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -123,6 +134,10 @@ fn status() -> Status {
         own_sid: winsvc::runs_with_own_sid(),
         auto_update: crate::update::automatic(),
         unlinked: None,
+        playing: session::playing(),
+        update: crate::update::pending(),
+        games: None,
+        logs: None,
         code: None,
         error: None,
     }
@@ -136,6 +151,8 @@ fn part(state: &str) -> Part {
         _ => Part::Stopped,
     }
 }
+
+const LOGS_TO_WINDOW: u64 = 512 * 1024;
 
 /// One link code per few seconds, however often the window asks.
 const CODE_EVERY: Duration = Duration::from_secs(5);
@@ -171,6 +188,9 @@ async fn answer(line: &str) -> Status {
             };
         }
         Ask::Status => {}
+        Ask::Games => return Status { games: Some(crate::games::kept().unwrap_or_default()), ..status() },
+        Ask::InstallUpdate => crate::update::install_waiting(),
+        Ask::Logs => return Status { logs: Some(agent::recent_logs(LOGS_TO_WINDOW)), ..status() },
         Ask::UpdatesOn | Ask::UpdatesOff => crate::update::set_automatic(ask == Ask::UpdatesOn),
         Ask::UnlinkAll => {
             info!("asked from this PC's Gigaplay window: unlink all cars");

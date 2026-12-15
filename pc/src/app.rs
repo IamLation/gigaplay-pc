@@ -15,7 +15,7 @@ use crate::{
 pub enum Seen {
     #[default]
     Waiting,
-    Answer(Status),
+    Answer(Box<Status>),
     Silent,
 }
 
@@ -215,7 +215,7 @@ impl Link {
             let mut ask = Ask::Status;
             loop {
                 let now = match local::ask(ask) {
-                    Ok(status) => Seen::Answer(status),
+                    Ok(status) => Seen::Answer(Box::new(status)),
                     Err(_) => Seen::Silent,
                 };
                 let view = view(&now);
@@ -315,23 +315,23 @@ mod tests {
     }
 
     fn title(s: Status) -> &'static str {
-        view(&Seen::Answer(s)).title
+        view(&Seen::Answer(Box::new(s))).title
     }
 
     #[test]
     fn each_state_has_its_headline_and_one_thing_to_do() {
-        let v = view(&Seen::Answer(ready()));
+        let v = view(&Seen::Answer(Box::new(ready())));
         assert_eq!((v.title, v.main, v.switch), ("Ready for your car", None, Some((Ask::Off, "Turn off"))));
         assert_eq!(v.rows.iter().map(|r| r.value).collect::<Vec<_>>(), ["Connected", "Running", "Running"]);
 
-        let v = view(&Seen::Answer(Status { stream: Stream::Playing, ..ready() }));
+        let v = view(&Seen::Answer(Box::new(Status { stream: Stream::Playing, ..ready() })));
         assert_eq!((v.title, v.main), ("Playing in your car", Some((Act::Ask(Ask::End), "End stream"))));
 
-        let v = view(&Seen::Answer(Status { stream: Stream::Left, closes_in: Some(540), ..ready() }));
+        let v = view(&Seen::Answer(Box::new(Status { stream: Stream::Left, closes_in: Some(540), ..ready() })));
         assert_eq!((v.title, v.main), ("Your car left a game running", Some((Act::Ask(Ask::End), "Close it now"))));
         assert!(v.text.contains("about 9 minutes"), "{}", v.text);
 
-        let v = view(&Seen::Answer(Status { off: true, ..ready() }));
+        let v = view(&Seen::Answer(Box::new(Status { off: true, ..ready() })));
         assert_eq!((v.title, v.main, v.switch), ("Gigaplay is off", Some((Act::Ask(Ask::On), "Turn on")), None));
 
         assert_eq!(view(&Seen::Silent).main, Some((Act::Repair, "Repair")));
@@ -340,7 +340,7 @@ mod tests {
 
     #[test]
     fn the_picture_says_linked_only_when_the_car_can_reach_this_pc() {
-        let sign = |s: Status| view(&Seen::Answer(s)).sign;
+        let sign = |s: Status| view(&Seen::Answer(Box::new(s))).sign;
         assert_eq!(sign(ready()), Sign::Ready);
         assert_eq!(sign(Status { stream: Stream::Playing, ..ready() }), Sign::Playing);
         assert_eq!(sign(Status { online: false, ..ready() }), Sign::Offline);
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(title(Status { sunshine: Part::Stopped, ..ready() }), "Sunshine isn’t running");
         let resting = Status { sunshine: Part::Stopped, on_demand: true, ..ready() };
         assert_eq!(title(resting.clone()), "Ready for your car");
-        assert_eq!(view(&Seen::Answer(resting)).rows[1].value, "Starts when you play");
+        assert_eq!(view(&Seen::Answer(Box::new(resting))).rows[1].value, "Starts when you play");
         assert_eq!(title(Status { sunshine: Part::Missing, on_demand: true, ..ready() }), "Sunshine isn’t running");
         assert_eq!(title(Status { off: true, stream: Stream::Closing, ..ready() }), "Closing the game…");
         assert_eq!(title(Status { online: false, ..ready() }), "Connecting to Gigaplay…");

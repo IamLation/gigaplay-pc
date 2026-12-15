@@ -243,6 +243,14 @@ static LINGERING: AtomicBool = AtomicBool::new(false);
 /// keeps the deadline.
 static LEFT_UNTIL: AtomicU64 = AtomicU64::new(0);
 static OFF: AtomicBool = AtomicBool::new(false);
+static PLAYING: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn playing() -> Option<String> {
+    if phase().0 == Stream::None {
+        return None;
+    }
+    PLAYING.lock().ok()?.clone()
+}
 
 pub fn lingering() -> bool {
     LINGERING.load(Ordering::SeqCst)
@@ -333,6 +341,9 @@ pub fn start(params: StartParams, state: State) {
             }
         });
         return;
+    }
+    if let Ok(mut playing) = PLAYING.lock() {
+        *playing = Some(params.app.clone().unwrap_or_else(|| "Steam Big Picture".to_string()));
     }
     let (stop_tx, stop_rx) = watch::channel(false);
     let quit = Arc::new(AtomicBool::new(false));

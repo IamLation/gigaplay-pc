@@ -367,6 +367,7 @@ fn offer_update(state: &State, info: UpdateInfo) {
     if info.v == VERSION {
         return;
     }
+    update::note_offered(&info.v);
     if !update::automatic() {
         update::wait_for_yes(info);
         return;
@@ -461,7 +462,7 @@ fn blank_paths(line: &str) -> String {
     out
 }
 
-fn recent_logs(max: u64) -> String {
+pub fn recent_logs(max: u64) -> String {
     let dir = crate::install::logs_dir();
     let newest = std::fs::read_dir(&dir)
         .ok()
