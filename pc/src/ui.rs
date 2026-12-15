@@ -629,7 +629,11 @@ impl Screen<'_> {
         let key = Rect::from_min_size(pos2(group.max.x - 24.0 - key_w, group.center().y - KEY_S / 2.0), vec2(key_w, KEY_S));
         match code {
             Some(code) => {
-                let readout = look::layout(&painter, code, look::sign(48.0), FG, f32::INFINITY, 1.0, 0.06, egui::Align::LEFT);
+                // As large as fits left of the Copy key (48 at most): never under it.
+                let room = key.min.x - 16.0 - (group.min.x + 24.0);
+                let natural = look::layout(&painter, code, look::sign(48.0), FG, f32::INFINITY, 1.0, 0.06, egui::Align::LEFT).rect.width();
+                let size = if natural > room { (48.0 * room / natural).floor().max(24.0) } else { 48.0 };
+                let readout = look::layout(&painter, code, look::sign(size), FG, f32::INFINITY, 1.0, 0.06, egui::Align::LEFT);
                 let at = pos2(group.min.x + 24.0, group.center().y - readout.rect.height() / 2.0);
                 painter.galley(at, readout, FG);
             }
