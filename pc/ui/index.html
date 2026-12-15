@@ -10,16 +10,24 @@
     <script src="app.js" defer></script>
   </head>
   <body>
-    <div class="ambient" aria-hidden="true"></div>
     <div id="app" class="app" hidden>
-      <aside class="side glass">
-        <div class="brand"><img src="mark.svg" alt="" width="28" height="28" /><span>Gigaplay</span></div>
+      <header id="bar" class="bar"></header>
+      <aside class="side">
         <nav id="nav" aria-label="Gigaplay"></nav>
-        <div id="side-foot" class="side-foot"></div>
+        <div id="device" class="foot"></div>
       </aside>
-      <main id="main" class="main" tabindex="-1"></main>
+      <main class="main">
+        <div id="strip"></div>
+        <div id="scroll" class="scroll" tabindex="-1">
+          <div id="ambient" class="ambient" aria-hidden="true"></div>
+          <div id="main" class="content"></div>
+        </div>
+      </main>
     </div>
-    <main id="flow" class="flow" hidden></main>
+    <div id="flow" class="flow" hidden>
+      <header id="flow-bar" class="bar"></header>
+      <main id="flow-page" class="flow-page"></main>
+    </div>
     <div id="layer"></div>
   </body>
 </html>

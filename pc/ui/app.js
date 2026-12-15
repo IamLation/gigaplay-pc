@@ -3,37 +3,51 @@
 const query = new URLSearchParams(location.search);
 const state = {
   mode: query.get('mode') || 'app',
-  page: query.get('page') || 'home',
+  page: query.get('page') || 'apps',
   hello: null,
   status: null,
+  win: null,
+  services: null,
+  signing: {},
+  arming: null,
+  cars: undefined,
+  unlinking: null,
   code: null,
   copied: false,
   unlinked: null,
   games: null,
-  signed: {},
   settings: null,
   checked: null,
   installing: false,
   logs: null,
   flow: null,
+  menu: false,
 };
 
 const send = (message) => window.ipc && window.ipc.postMessage(JSON.stringify(message));
 
 const GLYPHS = {
-  home: 'M224,120v96a8,8,0,0,1-8,8H160a8,8,0,0,1-8-8V164a4,4,0,0,0-4-4H108a4,4,0,0,0-4,4v52a8,8,0,0,1-8,8H40a8,8,0,0,1-8-8V120a16,16,0,0,1,4.69-11.31l80-80a16,16,0,0,1,22.62,0l80,80A16,16,0,0,1,224,120Z',
   car: 'M240,112H211.31L168,68.69A15.86,15.86,0,0,0,156.69,64H44.28A16,16,0,0,0,31,71.12L1.34,115.56A8.07,8.07,0,0,0,0,120v48a16,16,0,0,0,16,16H33a32,32,0,0,0,62,0h66a32,32,0,0,0,62,0h17a16,16,0,0,0,16-16V128A16,16,0,0,0,240,112ZM44.28,80H156.69l32,32H23ZM64,192a16,16,0,1,1,16-16A16,16,0,0,1,64,192Zm128,0a16,16,0,1,1,16-16A16,16,0,0,1,192,192Z',
+  browser: 'M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40Zm0,16V88H40V56Z',
   media: 'M168,224a8,8,0,0,1-8,8H96a8,8,0,0,1,0-16h64A8,8,0,0,1,168,224ZM232,64V176a24,24,0,0,1-24,24H48a24,24,0,0,1-24-24V64A24,24,0,0,1,48,40H208A24,24,0,0,1,232,64Zm-68,56a8,8,0,0,0-3.41-6.55l-40-28A8,8,0,0,0,108,92v56a8,8,0,0,0,12.59,6.55l40-28A8,8,0,0,0,164,120Z',
   games: 'M247.44,173.75a.68.68,0,0,0,0-.14L231.05,89.44c0-.06,0-.12,0-.18A60.08,60.08,0,0,0,172,40H83.89a59.88,59.88,0,0,0-59,49.52L8.58,173.61a.68.68,0,0,0,0,.14,36,36,0,0,0,60.9,31.71l.35-.37L109.52,160h37l39.71,45.09c.11.13.23.25.35.37A36.08,36.08,0,0,0,212,216a36,36,0,0,0,35.43-42.25ZM104,112H96v8a8,8,0,0,1-16,0v-8H72a8,8,0,0,1,0-16h8V88a8,8,0,0,1,16,0v8h8a8,8,0,0,1,0,16Zm40-8a8,8,0,0,1,8-8h24a8,8,0,0,1,0,16H152A8,8,0,0,1,144,104Zm84.37,87.47a19.84,19.84,0,0,1-12.9,8.23A20.09,20.09,0,0,1,198,194.31L167.8,160H172a60,60,0,0,0,51-28.38l8.74,45A19.82,19.82,0,0,1,228.37,191.47Z',
   gear: 'M237.94,107.21a8,8,0,0,0-3.89-5.4l-29.83-17-.12-33.62a8,8,0,0,0-2.83-6.08,111.91,111.91,0,0,0-36.72-20.67,8,8,0,0,0-6.46.59L128,41.85,97.88,25a8,8,0,0,0-6.47-.6A111.92,111.92,0,0,0,54.73,45.15a8,8,0,0,0-2.83,6.07l-.15,33.65-29.83,17a8,8,0,0,0-3.89,5.4,106.47,106.47,0,0,0,0,41.56,8,8,0,0,0,3.89,5.4l29.83,17,.12,33.63a8,8,0,0,0,2.83,6.08,111.91,111.91,0,0,0,36.72,20.67,8,8,0,0,0,6.46-.59L128,214.15,158.12,231a7.91,7.91,0,0,0,3.9,1,8.09,8.09,0,0,0,2.57-.42,112.1,112.1,0,0,0,36.68-20.73,8,8,0,0,0,2.83-6.07l.15-33.65,29.83-17a8,8,0,0,0,3.89-5.4A106.47,106.47,0,0,0,237.94,107.21ZM128,168a40,40,0,1,1,40-40A40,40,0,0,1,128,168Z',
-  help: 'M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm0,168a12,12,0,1,1,12-12A12,12,0,0,1,128,192Zm8-48.72V144a8,8,0,0,1-16,0v-8a8,8,0,0,1,8-8c13.23,0,24-9,24-20s-10.77-20-24-20-24,9-24,20v4a8,8,0,0,1-16,0v-4c0-19.85,17.94-36,40-36s40,16.15,40,36C168,125.38,154.24,139.93,136,143.28Z',
   pc: 'M120,76V188a4,4,0,0,1-4,4H96v16h15.73a8.18,8.18,0,0,1,8.25,7.47,8,8,0,0,1-8,8.53H64.27A8.18,8.18,0,0,1,56,216.53,8,8,0,0,1,64,208H80V192H32A24,24,0,0,1,8,168V96A24,24,0,0,1,32,72h84A4,4,0,0,1,120,76ZM248,48V208a16,16,0,0,1-16,16H152a16,16,0,0,1-16-16V48a16,16,0,0,1,16-16h80A16,16,0,0,1,248,48ZM203.9,181.57a12,12,0,1,0-10.34,10.33A12,12,0,0,0,203.9,181.57ZM224,103.47A8.18,8.18,0,0,0,215.73,96H168.27a8.18,8.18,0,0,0-8.25,7.47,8,8,0,0,0,8,8.53h48A8,8,0,0,0,224,103.47Zm0-32A8.18,8.18,0,0,0,215.73,64H168.27A8.18,8.18,0,0,0,160,71.47,8,8,0,0,0,168,80h48A8,8,0,0,0,224,71.47Z',
   check: 'M232.49,80.49l-128,128a12,12,0,0,1-17,0l-56-56a12,12,0,1,1,17-17L96,183,215.51,63.51a12,12,0,0,1,17,17Z',
   copy: 'M216,28H88A12,12,0,0,0,76,40V76H40A12,12,0,0,0,28,88V216a12,12,0,0,0,12,12H168a12,12,0,0,0,12-12V180h36a12,12,0,0,0,12-12V40A12,12,0,0,0,216,28ZM156,204H52V100H156Zm48-48H180V88a12,12,0,0,0-12-12H100V52H204Z',
   refresh: 'M244,56v48a12,12,0,0,1-12,12H184a12,12,0,1,1,0-24H201.1l-19-17.38c-.13-.12-.26-.24-.38-.37A76,76,0,1,0,127,204h1a75.53,75.53,0,0,0,52.15-20.72,12,12,0,0,1,16.49,17.45A99.45,99.45,0,0,1,128,228h-1.37A100,100,0,1,1,198.51,57.06L220,76.72V56a12,12,0,0,1,24,0Z',
   alert: 'M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm-8,56a8,8,0,0,1,16,0v56a8,8,0,0,1-16,0Zm8,104a12,12,0,1,1,12-12A12,12,0,0,1,128,184Z',
+  info: 'M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm-4,48a12,12,0,1,1-12,12A12,12,0,0,1,124,72Zm12,112a16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40a8,8,0,0,1,0,16Z',
   wrench: 'M232,96a72,72,0,0,1-100.94,66L79,222.22c-.12.14-.26.29-.39.42a32,32,0,0,1-45.26-45.26c.14-.13.28-.27.43-.39L94,124.94a72.07,72.07,0,0,1,83.54-98.78,8,8,0,0,1,3.93,13.19L144,80l5.66,26.35L176,112l40.65-37.52a8,8,0,0,1,13.19,3.93A72.6,72.6,0,0,1,232,96Z',
   external: 'M228,104a12,12,0,0,1-24,0V69l-59.51,59.51a12,12,0,0,1-17-17L187,52H152a12,12,0,0,1,0-24h64a12,12,0,0,1,12,12Zm-44,24a12,12,0,0,0-12,12v64H52V84h64a12,12,0,0,0,0-24H48A20,20,0,0,0,28,80V208a20,20,0,0,0,20,20H176a20,20,0,0,0,20-20V140A12,12,0,0,0,184,128Z',
+  power: 'M116,128V48a12,12,0,0,1,24,0v80a12,12,0,0,1-24,0Zm66.55-82a12,12,0,0,0-13.1,20.1C191.41,80.37,204,103,204,128a76,76,0,0,1-152,0c0-25,12.59-47.63,34.55-61.95A12,12,0,0,0,73.45,46C44.56,64.78,28,94.69,28,128a100,100,0,0,0,200,0C228,94.69,211.44,64.78,182.55,46Z',
+};
+
+const CAPTION = {
+  minimize: 'M0 5.5h10',
+  maximize: 'M2 .5h6A1.5 1.5 0 0 1 9.5 2v6A1.5 1.5 0 0 1 8 9.5H2A1.5 1.5 0 0 1 .5 8V2A1.5 1.5 0 0 1 2 .5z',
+  restore: 'M2 2.5h4A1.5 1.5 0 0 1 7.5 4v4A1.5 1.5 0 0 1 6 9.5H2A1.5 1.5 0 0 1 .5 8V4A1.5 1.5 0 0 1 2 2.5zM2.5.5H8A1.5 1.5 0 0 1 9.5 2v5.5',
+  close: 'M.5.5l9 9m0-9-9 9',
 };
 
 const LOGOS = {
@@ -52,14 +66,19 @@ const LOGOS = {
 };
 
 const PAGES = [
-  ['home', 'Home', 'home'],
-  ['cars', 'Cars', 'car'],
   ['apps', 'Apps', 'media'],
   ['games', 'Games', 'games'],
+  ['cars', 'Cars', 'car'],
   null,
   ['settings', 'Settings', 'gear'],
-  ['help', 'Help', 'help'],
 ];
+
+const USES = {
+  apps: ['hello', 'services', 'signing', 'arming'],
+  games: ['games'],
+  cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming'],
+  settings: ['hello', 'status', 'settings', 'checked', 'installing', 'logs'],
+};
 
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
@@ -73,20 +92,31 @@ function h(tag, props, ...kids) {
   return el;
 }
 
-function icon(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 256 256');
-  svg.setAttribute('class', 'icon');
-  svg.setAttribute('aria-hidden', 'true');
+function svg(viewBox, d, cls) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  el.setAttribute('viewBox', viewBox);
+  el.setAttribute('class', cls);
+  el.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', GLYPHS[name]);
-  svg.append(path);
-  return svg;
+  path.setAttribute('d', d);
+  el.append(path);
+  return el;
 }
+
+const icon = (name) => svg('0 0 256 256', GLYPHS[name], 'icon');
 
 function button(label, kind, onclick, o = {}) {
   const cls = ['btn', kind, o.small && 'small', o.waiting && 'waiting'].filter(Boolean).join(' ');
-  return h('button', { class: cls, type: 'button', onclick, disabled: o.disabled || o.waiting, 'data-k': o.k || label, 'aria-busy': o.waiting && 'true' }, o.icon && icon(o.icon), label);
+  return h(
+    'button',
+    { class: cls, type: 'button', onclick, disabled: o.disabled || o.waiting, 'data-k': o.k || label, 'aria-busy': o.waiting && 'true', 'aria-label': o.label },
+    o.icon && icon(o.icon),
+    label,
+  );
+}
+
+function round(glyph, label, onclick, o = {}) {
+  return h('button', { class: 'btn round' + (o.waiting ? ' waiting' : ''), type: 'button', onclick, disabled: o.waiting, 'aria-label': label, title: label, 'data-k': label }, icon(glyph));
 }
 
 function toggle(label, on, change) {
@@ -94,21 +124,40 @@ function toggle(label, on, change) {
 }
 
 function row(title, detail, ...controls) {
-  return h('div', { class: 'row' }, h('div', { class: 'what' }, h('b', {}, title), detail && h('span', {}, detail)), ...controls);
+  return h('div', { class: 'row' }, h('div', { class: 'what' }, h('b', {}, title), detail && h('span', {}, detail)), h('div', { class: 'controls' }, ...controls));
 }
 
 const page = (...kids) => h('div', { class: 'page' }, ...kids);
-const head = (title, lede, extra) => h('header', { class: 'head' }, h('div', { class: 'line' }, h('h1', {}, title), extra), lede && h('p', {}, lede));
-const card = (cls, ...kids) => h('section', { class: 'card ' + cls }, ...kids);
+const head = (title, lede) => h('header', { class: 'head' }, h('h1', {}, title), lede && h('p', {}, lede));
+const section = (title, extra, ...kids) => h('section', { class: 'section' }, h('div', { class: 'section-head' }, h('h2', {}, title), extra), ...kids);
 const note = (glyph, text) => h('p', { class: 'note' }, icon(glyph), h('span', {}, text));
+const dot = (tone) => h('span', { class: 'dot ' + tone });
 
 function go(to) {
+  if (!USES[to]) return;
+  const moved = state.page !== to;
   state.page = to;
-  if (to === 'cars' && (!state.code || state.code.error)) askCode();
+  state.arming = null;
+  state.menu = false;
+  if (to === 'apps') askServices();
+  if (to === 'cars') {
+    if (!state.code || state.code.error) askCode();
+    askCars();
+  }
   if (to === 'games') askGames();
-  if (to === 'help') state.checked = null;
-  render();
-  document.getElementById('main').scrollTop = 0;
+  if (to === 'settings') state.checked = null;
+  render(moved);
+  if (moved) document.getElementById('scroll').scrollTop = 0;
+}
+
+function askServices() {
+  if (Object.values(state.signing).includes('open')) return;
+  send({ do: 'services' });
+}
+
+function askCars() {
+  if (state.cars === undefined || (state.cars && state.cars.error)) state.cars = 'waiting';
+  send({ do: 'cars' });
 }
 
 function askCode() {
@@ -122,16 +171,18 @@ function askGames() {
   send({ do: 'games' });
 }
 
-function ask(what) {
-  send({ do: 'ask', ask: what });
-}
+const ask = (what) => send({ do: 'ask', ask: what });
+const openUrl = (url) => send({ do: 'open', url });
 
-function copy(code) {
-  send({ do: 'copy', text: code });
-}
-
-function openUrl(url) {
-  send({ do: 'open', url });
+let armTimer = 0;
+function arm(key) {
+  state.arming = key;
+  clearTimeout(armTimer);
+  armTimer = setTimeout(() => {
+    state.arming = null;
+    render();
+  }, 5000);
+  render();
 }
 
 function displayName(app) {
@@ -146,104 +197,218 @@ function logo(id) {
   let height = Math.min(20 * factor, 44);
   const width = height * (9 / 16) * ratio;
   if (width > 64) height *= 64 / width;
-  const img = h('img', { src: `marks/${id}.svg`, alt: '', class: 'logo' });
+  const img = h('img', { src: `marks/${id}.svg`, alt: '', class: 'logo', draggable: 'false' });
   img.style.height = height + '%';
   return img;
 }
 
-function media(app) {
-  const name = displayName(app);
-  const service = state.hello && state.hello.apps.find((a) => a.name === name);
-  if (service) return h('div', { class: 'media' }, logo(service.id));
-  const game = state.games && state.games.games && state.games.games.find((g) => g.app === app);
-  if (game && game.art) return h('div', { class: 'media' }, h('img', { class: 'art', src: game.art, alt: '' }));
-  return h('div', { class: 'media' }, icon(app === 'Desktop' ? 'pc' : 'games'));
+function art(src, fallback) {
+  const img = h('img', { src, alt: '', class: 'art', draggable: 'false' });
+  img.addEventListener('error', () => img.replaceWith(icon(fallback)));
+  return img;
 }
 
+function thumb(app) {
+  const name = displayName(app);
+  const service = state.hello && state.hello.apps.find((a) => a.name === name);
+  const game = state.games && state.games.games && state.games.games.find((g) => g.app === app);
+  const fill = service ? logo(service.id) : game && game.art ? art(game.art, 'games') : icon(app === 'Desktop' ? 'pc' : 'games');
+  return h('span', { class: 'thumb' }, fill);
+}
+
+const TONES = { ready: 'good', streaming: 'good', connecting: 'busy' };
+
 function pill(s) {
-  const tone = { ready: 'good', streaming: 'good', connecting: 'busy', repair: 'attention' }[s.state] || 'quiet';
-  return h('span', { class: 'pill' }, tone === 'attention' ? icon('alert') : h('span', { class: 'dot ' + tone }), s.pill);
+  return h('span', { class: 'pill', title: s.pill }, s.state === 'repair' ? icon('alert') : dot(TONES[s.state] || 'quiet'), h('span', { class: 'pill-word' }, s.pill));
 }
 
 function act(choice) {
+  state.menu = false;
   if (choice.do === 'repair') send({ do: 'repair' });
   else ask(choice.do);
+  render();
 }
 
-function home() {
+function strip() {
   const s = state.status;
-  const pc = (state.hello && state.hello.pc) || 'This PC';
-  if (!s || s.service === 'waiting') {
-    return page(head(pc, null, pill({ state: 'checking', pill: 'Checking' })), card('hero', h('div', { class: 'words' }, h('h2', {}, 'Checking this PC…'))));
-  }
-  const streaming = s.stream && s.stream !== 'none' && s.playing;
-  const words = h(
-    'div',
-    { class: 'words' },
-    streaming && h('p', { class: 'eyebrow' }, s.title),
-    h('h2', {}, streaming ? displayName(s.playing) : s.title),
-    h('p', { class: 'sub' }, s.text),
-    (s.main || s.switch) &&
-      h('div', { class: 'actions' }, s.main && button(s.main.label, 'white', () => act(s.main)), s.switch && button(s.switch.label, 'graphite', () => act(s.switch))),
-  );
-  const parts = card('hero', streaming && media(s.playing), words);
-  const rows = s.rows.length
-    ? card(
-        'list facts',
-        h('h3', { class: 'cardhead' }, 'This PC'),
-        s.rows.map((r) => row(r.name, null, h('span', { class: 'value' }, r.tone === 'attention' ? icon('alert') : h('span', { class: 'dot ' + r.tone }), r.value))),
-      )
-    : null;
-  const awake =
-    s.awake != null &&
-    card(
-      'list',
-      row('Keep this PC awake', 'So your car never finds it asleep.', toggle('Keep this PC awake', s.awake, (on) => {
-        s.awake = on;
-        ask(on ? 'awake_on' : 'awake_off');
-        render();
-      })),
+  if (!s || s.service === 'waiting') return null;
+  if (s.stream && s.stream !== 'none' && s.playing) {
+    return h(
+      'div',
+      { class: 'strip', role: 'status' },
+      thumb(s.playing),
+      h('div', { class: 'what' }, h('b', {}, displayName(s.playing)), h('span', {}, s.title)),
+      s.main && button(s.main.label, 'graphite', () => act(s.main), { small: true }),
     );
-  const link = rows && card('list', row('Link a car', 'A code for a car that isn’t linked yet.', button('Link a car', 'graphite', () => go('cars'), { icon: 'car' })));
-  return page(head(pc, null, pill(s)), parts, rows && h('div', { class: 'two' }, rows, h('div', { class: 'stack' }, awake, link)));
+  }
+  if (!s.main) return null;
+  return h(
+    'div',
+    { class: 'strip', role: 'status' },
+    h('span', { class: 'thumb glyph' }, icon(s.state === 'repair' ? 'alert' : 'power')),
+    h('div', { class: 'what' }, h('b', {}, s.title), h('span', {}, s.text)),
+    button(s.main.label, 'white', () => act(s.main), { small: true }),
+  );
 }
 
-function codeBox(code, again) {
-  if (code && code.error) {
-    return h('div', { class: 'pad card' }, note('alert', code.error), h('div', { class: 'actions' }, button('Try again', 'white', again, { icon: 'refresh' })));
+function appTile(app) {
+  const id = app.id;
+  const chrome = state.hello.chrome;
+  const known = state.services ? state.services[id] || 'unknown' : 'checking';
+  const doing = state.signing[id];
+  const armed = state.arming === 'out:' + id;
+  let key = null;
+  let line = null;
+  if (doing === 'leaving') key = button('Sign out', 'red', null, { small: true, waiting: true, k: 'key-' + id });
+  else if (known === 'in' && armed) key = button('Yes, sign out', 'danger', () => signOut(id), { small: true, k: 'key-' + id, label: `Sign out of ${app.name} on this PC` });
+  else if (known === 'in') key = button('Sign out', 'red', () => arm('out:' + id), { small: true, k: 'key-' + id, disabled: !chrome, label: `Sign out of ${app.name}` });
+  else if (known !== 'checking') {
+    const label = known === 'unknown' ? `Open ${app.name} in Chrome` : `Sign in to ${app.name}`;
+    key = button(known === 'unknown' ? 'Open' : 'Sign in', 'graphite', () => signIn(id), { small: true, k: 'key-' + id, disabled: !chrome, waiting: doing === 'waiting', label });
   }
+
+  if (doing && doing.error) line = h('span', { class: 'meta error' }, doing.error);
+  else if (doing === 'open') line = h('span', { class: 'meta' }, 'Finish signing in in Chrome, then close it.');
+  else if (known === 'checking') line = h('span', { class: 'meta' }, 'Checking…');
+  else if (known === 'in') line = h('span', { class: 'meta signed' }, icon('check'), 'Signed in');
+  else if (known === 'out') line = h('span', { class: 'meta' }, 'Not signed in');
+  else line = h('span', { class: 'meta' }, 'Couldn’t check');
+
+  return h(
+    'div',
+    { class: 'tile' },
+    h('button', { class: 'well', type: 'button', onclick: () => signIn(id), disabled: !chrome, 'aria-label': `Open ${app.name} in Chrome`, 'data-k': 'open-' + id }, logo(id)),
+    h('div', { class: 'tile-foot' }, h('div', { class: 'what' }, h('b', {}, app.name), line), key),
+  );
+}
+
+function apps() {
+  const hello = state.hello;
+  if (!hello) return page(head('Apps'));
+  return page(
+    head('Apps', 'Sign in here once. Gigaplay keeps each sign-in for your car.'),
+    !hello.chrome &&
+      h(
+        'div',
+        { class: 'banner' },
+        icon('alert'),
+        h('p', {}, 'Apps open in Google Chrome, which isn’t on this PC yet.'),
+        button('Get Chrome', 'white', () => openUrl('https://www.google.com/chrome/'), { small: true, icon: 'external' }),
+      ),
+    h('div', { class: 'tiles' }, hello.apps.map(appTile)),
+  );
+}
+
+function signIn(id) {
+  state.signing[id] = 'waiting';
+  state.arming = null;
+  send({ do: 'sign_in', app: id });
+  render();
+}
+
+function signOut(id) {
+  state.signing[id] = 'leaving';
+  state.arming = null;
+  send({ do: 'sign_out', app: id });
+  render();
+}
+
+const DAY = 864e5;
+const midnight = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+
+function date(iso) {
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return ymd ? new Date(+ymd[1], ymd[2] - 1, +ymd[3]) : new Date(iso);
+}
+
+function day(iso) {
+  const d = date(iso);
+  const year = d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year });
+}
+
+function used(iso) {
+  if (!iso) return 'Not used yet';
+  const days = Math.round((midnight(new Date()) - midnight(date(iso))) / DAY);
+  if (days <= 0) return 'Used today';
+  if (days === 1) return 'Used yesterday';
+  return 'Used ' + day(iso);
+}
+
+function carRow(car) {
+  const armed = state.arming === 'car:' + car.id;
+  const name = car.id === 'older' ? 'Cars linked earlier' : car.label || 'Car';
+  const browser = car.label && !/tesla/i.test(car.label);
+  return h(
+    'li',
+    { class: 'row car' },
+    h('span', { class: 'glyph' }, icon(browser ? 'browser' : 'car')),
+    h('div', { class: 'what' }, h('b', {}, name), h('span', {}, car.linked ? `Linked ${day(car.linked)} · ${used(car.used)}` : used(car.used))),
+    armed
+      ? button('Yes, unlink', 'danger', () => unlink(car.id), { small: true, k: 'unlink-' + car.id, label: 'Unlink ' + name })
+      : button('Unlink', 'graphite', () => arm('car:' + car.id), { small: true, k: 'unlink-' + car.id, waiting: state.unlinking === car.id, label: 'Unlink ' + name }),
+  );
+}
+
+function unlink(id) {
+  state.unlinking = id;
+  state.arming = null;
+  send({ do: 'unlink', id });
+  render();
+}
+
+function carList() {
+  const list = state.cars;
+  if (!list || list === 'waiting') {
+    if (list === null) return h('div', { class: 'quiet-line' }, h('span', { class: 'glyph' }, icon('info')), h('p', {}, 'Linked cars show here after an update.'));
+    const still = () =>
+      h(
+        'li',
+        { class: 'row car', 'aria-hidden': 'true' },
+        h('span', { class: 'glyph still' }),
+        h('div', { class: 'what' }, h('span', { class: 'still line' }), h('span', { class: 'still line short' })),
+      );
+    return h('ul', { class: 'rows', 'aria-busy': 'true' }, still(), still());
+  }
+  const quiet = (glyph, ...kids) => h('div', { class: 'quiet-line' }, h('span', { class: 'glyph' }, icon(glyph)), ...kids);
+  if (list.error) return quiet('alert', h('p', {}, list.error), button('Try again', 'graphite', askCars, { small: true, icon: 'refresh' }));
+  if (!list.length) return quiet('car', h('div', {}, h('b', {}, 'No cars yet'), h('p', {}, 'Link one with the code below.')));
+  return h('ul', { class: 'rows' }, list.map(carRow));
+}
+
+function codeBlock(code, again) {
+  if (code && code.error) return h('div', { class: 'code-error' }, note('alert', code.error), again && button('Try again', 'graphite', again, { small: true, icon: 'refresh' }));
   const ready = code && code.code;
   return h(
     'div',
-    { class: 'code' },
-    ready ? h('output', { 'aria-label': 'Link code' }, ready) : h('div', { class: 'still', 'aria-label': 'Getting a code' }),
-    button(state.copied ? 'Copied' : 'Copy', 'graphite', () => copy(ready), { icon: state.copied ? 'check' : 'copy', disabled: !ready, k: 'copy' }),
+    { class: 'code-row' },
+    ready
+      ? h('output', { class: 'code', 'aria-label': 'Link code ' + ready.split('').join(' ') }, h('span', {}, ready.slice(0, 3)), h('span', {}, ready.slice(3)))
+      : h('span', { class: 'code still', 'aria-label': 'Getting a code' }),
+    button(state.copied ? 'Copied' : 'Copy', 'graphite', () => send({ do: 'copy', text: ready }), { icon: state.copied ? 'check' : 'copy', disabled: !ready, k: 'copy' }),
+    again && round('refresh', 'New code', again, { waiting: state.code === 'waiting' }),
   );
 }
 
 function cars() {
   const code = state.code === 'waiting' ? null : state.code;
+  const list = state.cars;
   const u = state.unlinked;
+  const some = list === null || (Array.isArray(list) && list.length > 0);
   return page(
-    head('Cars', 'Link a car to this PC, or unlink every car at once.'),
-    card(
-      'pad',
-      h('h2', {}, 'Link a car'),
-      h('ol', { class: 'steps' }, h('li', {}, 'In the car: gigaplay.app, then PC.'), h('li', {}, 'Type this code there. It expires in an hour.')),
-      codeBox(code, askCode),
-      h(
-        'div',
-        { class: 'foot' },
-        h('p', { class: 'small' }, 'Your car stays linked after that.'),
-        button('New code', 'graphite', askCode, { small: true, icon: 'refresh', waiting: state.code === 'waiting' }),
-      ),
+    head('Cars', 'The cars that reach this PC, and a code to link another.'),
+    section(
+      'Linked',
+      some && button('Unlink all…', 'ghost', confirmUnlink, { small: true, waiting: u === 'waiting' }),
+      carList(),
+      u && u !== 'waiting' && h('p', { class: u.ok ? 'meta' : 'note error', role: 'status' }, u.text),
     ),
-    card(
-      'pad',
-      h('h3', {}, 'Unlink all cars'),
-      h('p', { class: 'sub' }, 'Every car linked to this PC needs a new code from it to connect again.'),
-      h('div', { class: 'actions' }, button('Unlink all cars…', 'graphite', confirmUnlink, { waiting: u === 'waiting' })),
-      u && u !== 'waiting' && h('p', { class: u.ok ? 'small' : 'note error', role: 'status' }, u.text),
+    section(
+      'Link a car',
+      null,
+      h('p', { class: 'sub' }, 'In the car, open gigaplay.app, tap PC, and type this code.'),
+      codeBlock(code, askCode),
+      h('p', { class: 'meta' }, 'It works for an hour. Your car stays linked after that.'),
     ),
   );
 }
@@ -273,100 +438,34 @@ function confirmUnlink() {
   document.addEventListener('keydown', keys);
   const dialog = h(
     'div',
-    { class: 'dialog glass', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'unlink-title', 'aria-describedby': 'unlink-text' },
+    { class: 'dialog', role: 'alertdialog', 'aria-modal': 'true', 'aria-labelledby': 'unlink-title', 'aria-describedby': 'unlink-text' },
     h('h2', { id: 'unlink-title' }, 'Unlink every car?'),
-    h('p', { id: 'unlink-text', class: 'sub' }, 'Each car linked to this PC needs a new code from this PC to connect again.'),
+    h('p', { id: 'unlink-text' }, 'Each car linked to this PC needs a new code from it to connect again.'),
     h('div', { class: 'actions' }, cancel, sure),
   );
   layer.replaceChildren(h('div', { class: 'scrim', onclick: (e) => e.target === e.currentTarget && close() }, dialog));
   cancel.focus();
 }
 
-function apps() {
-  const hello = state.hello;
-  if (!hello) return page(head('Apps'));
-  const tiles = hello.apps.map((app) => {
-    const signed = state.signed[app.id];
-    const said = signed === 'ok' ? 'Opened in Chrome. Close it when you’re done.' : signed && signed.error;
-    return h(
-      'div',
-      { class: 'card tile' },
-      h('div', { class: 'well' }, logo(app.id)),
-      h(
-        'div',
-        { class: 'bar' },
-        h('b', {}, app.name),
-        button('Sign in', 'graphite', () => signIn(app.id), { small: true, waiting: signed === 'waiting', disabled: !hello.chrome, k: 'sign-' + app.id }),
-      ),
-      said && h('p', { class: 'said', role: 'status' }, said),
-    );
-  });
-  return page(
-    head('Apps', 'The services your car opens on this PC. Sign in to each one here, once: Gigaplay keeps the sign-ins for your car, in a Chrome of its own.'),
-    !hello.chrome &&
-      card(
-        'pad',
-        note('alert', 'Apps open in Google Chrome, which isn’t on this PC yet.'),
-        h('div', { class: 'actions' }, button('Get Chrome', 'white', () => openUrl('https://www.google.com/chrome/'), { icon: 'external' })),
-      ),
-    h('div', { class: 'grid' }, tiles),
-  );
-}
-
-function signIn(id) {
-  state.signed[id] = 'waiting';
-  send({ do: 'sign_in', app: id });
-  render();
-}
-
 function gameTile(game) {
-  const well = h('div', { class: 'well' });
-  if (game.art) {
-    const img = h('img', { src: game.art, alt: '', loading: 'lazy' });
-    img.addEventListener('error', () => well.replaceChildren(icon('games')));
-    well.append(img);
-  } else well.append(icon(game.kind === 'desktop' ? 'pc' : 'games'));
+  const well = h('div', { class: 'well' }, game.art ? art(game.art, 'games') : icon(game.kind === 'desktop' ? 'pc' : 'games'));
   return h('div', { class: 'game' }, well, h('b', { title: game.name }, game.name));
 }
 
 function games() {
   const g = state.games;
-  const top = head('Games', 'Your PC’s library, as your car shows it.');
+  const count = g && g.games && g.games.length;
+  const top = head('Games', count ? `${count} in this PC’s library, as your car shows them.` : 'This PC’s library, as your car shows it.');
   if (!g || g === 'waiting') {
-    const still = Array.from({ length: 8 }, () => h('div', { class: 'game', 'aria-hidden': 'true' }, h('div', { class: 'well still-shape' }), h('div', { class: 'still-shape line' })));
-    return page(top, h('div', { class: 'grid games' }, still));
+    const still = Array.from({ length: 10 }, () => h('div', { class: 'game', 'aria-hidden': 'true' }, h('div', { class: 'well still' }), h('span', { class: 'still line' })));
+    return page(top, h('div', { class: 'games', 'aria-busy': 'true' }, still));
   }
-  if (g.error) {
-    return page(top, card('empty', icon('alert'), h('h2', {}, 'Couldn’t read the games'), h('p', {}, g.error), button('Try again', 'white', askGames, { icon: 'refresh' })));
-  }
-  if (!g.games.length) {
-    return page(top, card('empty', icon('games'), h('h2', {}, 'No games yet'), h('p', {}, 'They show here once your car has opened PC and found this PC’s library.')));
-  }
-  return page(top, h('div', { class: 'grid games' }, g.games.map(gameTile)));
+  if (g.error) return page(top, empty('alert', 'Couldn’t read the games', g.error, button('Try again', 'graphite', askGames, { icon: 'refresh' })));
+  if (!g.games.length) return page(top, empty('games', 'No games yet', 'They show here once your car has opened PC and found this PC’s library.'));
+  return page(top, h('div', { class: 'games' }, g.games.map(gameTile)));
 }
 
-function settings() {
-  const s = state.status;
-  const hello = state.hello || {};
-  const err = state.settings && state.settings.error;
-  return page(
-    head('Settings'),
-    card(
-      'list',
-      row('Install updates automatically', 'Updates install when no game is streaming.', toggle('Install updates automatically', s && s.auto_update, (on) => {
-        s.auto_update = on;
-        ask(on ? 'updates_on' : 'updates_off');
-        render();
-      })),
-      row('Start with Windows', 'Puts Gigaplay by the clock when you sign in.', toggle('Start with Windows', hello.start_with_windows, (on) => {
-        hello.start_with_windows = on;
-        send({ do: 'start_with_windows', on });
-        render();
-      })),
-    ),
-    err && note('alert', err),
-  );
-}
+const empty = (glyph, title, text, key) => h('div', { class: 'empty' }, icon(glyph), h('h2', {}, title), h('p', {}, text), key);
 
 function updateLine() {
   const c = state.checked;
@@ -381,98 +480,231 @@ function updateLine() {
   return c ? 'You have the latest version.' : 'Gigaplay for PC updates itself.';
 }
 
-function help() {
+function settings() {
+  const s = state.status;
   const hello = state.hello || {};
-  const s = state.status || {};
   const c = state.checked;
-  const found = (c && c.update) || s.update;
-  const automatic = c ? c.auto_update : s.auto_update;
+  const found = (c && c.update) || (s && s.update);
+  const automatic = c ? c.auto_update : s && s.auto_update;
   const logs = state.logs;
+  const err = state.settings && state.settings.error;
   return page(
-    head('Help'),
-    card(
-      'list',
-      row(
-        `Version ${hello.version || ''}`,
-        updateLine(),
-        found &&
-          !automatic &&
-          button('Install now', 'white', () => {
-            state.installing = true;
-            ask('install_update');
-            render();
-          }, { disabled: state.installing }),
-        button('Check for updates', 'graphite', () => {
-          state.checked = 'waiting';
-          send({ do: 'check_updates' });
-          render();
-        }, { waiting: c === 'waiting' }),
-      ),
-      row(
-        'Logs',
-        logs && logs.error ? logs.error : 'A copy of the latest log, ready to send to support.',
-        button('Open logs', 'graphite', () => {
-          state.logs = 'waiting';
-          send({ do: 'open_logs' });
-          render();
-        }, { waiting: logs === 'waiting' }),
-      ),
-      row('Repair', 'Starts Gigaplay and Sunshine again and relinks this PC. Windows asks first.', button('Repair', 'graphite', () => send({ do: 'repair' }), { icon: 'wrench' })),
-      row('Licenses', 'Gigaplay for PC is free software under the GNU GPL.', button('View', 'graphite', () => send({ do: 'licenses' }))),
+    head('Settings'),
+    h(
+      'div',
+      { class: 'rows' },
+      row('Keep this PC awake', 'So your car never finds it asleep.', toggle('Keep this PC awake', s && s.awake, (on) => {
+        s.awake = on;
+        ask(on ? 'awake_on' : 'awake_off');
+        render();
+      })),
+      row('Install updates automatically', 'Updates install when no game is streaming.', toggle('Install updates automatically', s && s.auto_update, (on) => {
+        s.auto_update = on;
+        ask(on ? 'updates_on' : 'updates_off');
+        render();
+      })),
+      row('Start with Windows', 'Puts Gigaplay by the clock when you sign in.', toggle('Start with Windows', hello.start_with_windows, (on) => {
+        hello.start_with_windows = on;
+        send({ do: 'start_with_windows', on });
+        render();
+      })),
     ),
-    h('p', { class: 'small' }, button('gigaplay.app', 'graphite', () => openUrl('https://gigaplay.app/'), { small: true, icon: 'external' })),
+    err && note('alert', err),
+    section(
+      'About',
+      null,
+      h(
+        'div',
+        { class: 'rows' },
+        row(
+          `Gigaplay for PC ${hello.version || ''}`,
+          updateLine(),
+          found &&
+            !automatic &&
+            button('Install now', 'white', () => {
+              state.installing = true;
+              ask('install_update');
+              render();
+            }, { small: true, disabled: state.installing }),
+          button('Check for updates', 'graphite', () => {
+            state.checked = 'waiting';
+            send({ do: 'check_updates' });
+            render();
+          }, { small: true, waiting: c === 'waiting' }),
+        ),
+        row(
+          'Logs',
+          logs && logs.error ? logs.error : 'A copy of the latest log, ready to send to support.',
+          button('Open logs', 'graphite', () => {
+            state.logs = 'waiting';
+            send({ do: 'open_logs' });
+            render();
+          }, { small: true, waiting: logs === 'waiting' }),
+        ),
+        row('Repair', 'Starts Gigaplay and Sunshine again and relinks this PC. Windows asks first.', button('Repair', 'graphite', () => send({ do: 'repair' }), { small: true })),
+        row('Licenses', 'Gigaplay for PC is free software under the GNU GPL.', button('View', 'graphite', () => send({ do: 'licenses' }), { small: true })),
+      ),
+      h('div', {}, button('gigaplay.app', 'ghost', () => openUrl('https://gigaplay.app/'), { small: true, icon: 'external' })),
+    ),
   );
 }
 
-const RENDER = { home, cars, apps, games, settings, help };
+const RENDER = { apps, games, cars, settings };
 
-function renderNav() {
-  const nav = document.getElementById('nav');
-  nav.replaceChildren(
+function captionButtons(flow) {
+  const win = state.win;
+  if (!win) return null;
+  const held = (act) => (act === 'maximize' ? (win.hover === 'max' ? ' hover' : '') + (win.pressed ? ' pressed' : '') : '');
+  const busy = flow && state.flow && state.flow.stage === 'working';
+  const key = (act, glyph, label) =>
+    h(
+      'button',
+      {
+        id: 'cap-' + act,
+        class: 'cap ' + act + held(act),
+        type: 'button',
+        title: label,
+        tabindex: '-1',
+        disabled: act === 'close' && busy,
+        'aria-label': label,
+        onclick: () => send({ do: 'window', act }),
+      },
+      svg('0 0 10 10', CAPTION[glyph], 'cap-glyph'),
+    );
+  return h(
+    'div',
+    { class: 'caps' },
+    key('minimize', 'minimize', 'Minimize'),
+    !flow && key('maximize', win.maximized ? 'restore' : 'maximize', win.maximized ? 'Restore' : 'Maximize'),
+    key('close', 'close', 'Close'),
+  );
+}
+
+const brand = () => h('div', { class: 'brand' }, h('img', { src: 'mark.svg', alt: '', width: 20, height: 20, draggable: 'false' }), h('span', {}, 'Gigaplay'));
+
+function deviceMenu() {
+  const s = state.status || {};
+  const choices = [s.switch, s.main && s.main.do !== 'end' ? s.main : null].filter(Boolean);
+  return h(
+    'div',
+    { class: 'menu', role: 'menu', 'aria-label': (state.hello && state.hello.pc) || 'This PC' },
+    (s.rows || []).map((r) => h('div', { class: 'fact' }, h('span', {}, r.name), h('span', { class: 'value' }, r.tone === 'attention' ? icon('alert') : dot(r.tone), r.value))),
+    choices.length > 0 && (s.rows || []).length > 0 && h('div', { class: 'sep', role: 'separator' }),
+    choices.map((c) =>
+      h('button', { class: 'menu-item', type: 'button', role: 'menuitem', 'data-k': 'menu-' + c.do, onclick: () => act(c) }, icon(c.do === 'repair' ? 'wrench' : 'power'), c.label),
+    ),
+  );
+}
+
+let barShown = '';
+let capShown = '';
+
+function renderBar(id, flow) {
+  const key = JSON.stringify([state.win, flow && state.flow && state.flow.stage]);
+  if (key !== barShown) {
+    barShown = key;
+    document.getElementById(id).replaceChildren(brand(), captionButtons(flow) || '');
+  }
+  const max = document.getElementById('cap-maximize');
+  if (!max) return;
+  const r = max.getBoundingClientRect();
+  const rect = { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
+  const said = JSON.stringify(rect);
+  if (said !== capShown) {
+    capShown = said;
+    send({ do: 'window', act: 'caption', max: rect });
+  }
+}
+
+function renderShell() {
+  const s = state.status;
+  const narrow = matchMedia('(max-width: 759px)').matches;
+  renderBar('bar', false);
+  document.getElementById('nav').replaceChildren(
     ...PAGES.map((p) =>
       p
-        ? h('button', { class: 'nav-item', type: 'button', 'aria-current': state.page === p[0] ? 'page' : null, 'data-k': 'nav-' + p[0], onclick: () => go(p[0]) }, icon(p[2]), p[1])
+        ? h(
+            'button',
+            {
+              class: 'nav-item',
+              type: 'button',
+              title: narrow ? p[1] : null,
+              'aria-label': p[1],
+              'aria-current': state.page === p[0] ? 'page' : null,
+              'data-k': 'nav-' + p[0],
+              onclick: () => go(p[0]),
+            },
+            icon(p[2]),
+            h('span', { class: 'nav-label' }, p[1]),
+          )
         : h('div', { class: 'nav-gap' }),
     ),
   );
-  const s = state.status;
-  const foot = document.getElementById('side-foot');
-  foot.title = s ? s.pill : '';
-  foot.replaceChildren(
-    s && (s.state === 'repair' ? icon('alert') : h('span', { class: 'dot ' + ({ ready: 'good', streaming: 'good', connecting: 'busy' }[s.state] || 'quiet') })),
-    h('span', {}, (state.hello && state.hello.pc) || 'This PC'),
+  const name = (state.hello && state.hello.pc) || 'This PC';
+  const known = s && s.service !== 'waiting' ? s : { state: 'checking', pill: 'Checking' };
+  document.getElementById('device').replaceChildren(
+    state.menu ? deviceMenu() : '',
+    h(
+      'button',
+      {
+        class: 'device',
+        type: 'button',
+        title: `${name}: ${known.pill}`,
+        'aria-haspopup': 'menu',
+        'aria-expanded': String(state.menu),
+        'data-k': 'device',
+        'data-tone': known.state === 'repair' ? 'attention' : TONES[known.state] || 'quiet',
+        onclick: () => ((state.menu = !state.menu), render()),
+      },
+      h('span', { class: 'glyph' }, icon('pc')),
+      h('span', { class: 'device-what' }, h('span', { class: 'device-name' }, name), pill(known)),
+    ),
   );
+  document.getElementById('strip').replaceChildren(strip() || '');
+}
+
+let shown = '';
+
+function renderMain(moved) {
+  const key = state.page + JSON.stringify(USES[state.page].map((k) => state[k]));
+  if (key === shown && !moved) return;
+  shown = key;
+  const view = RENDER[state.page]();
+  view.dataset.page = state.page;
+  if (moved) view.classList.add('enter');
+  document.getElementById('main').replaceChildren(view);
+  ambient();
 }
 
 function ambient() {
-  const layer = document.querySelector('.ambient');
+  const layer = document.getElementById('ambient');
   const g = state.games;
-  const art = state.page === 'games' && g && g.games && (g.games.find((x) => x.art) || {}).art;
-  if (art && layer.dataset.art !== art) {
-    layer.dataset.art = art;
-    layer.replaceChildren(h('img', { src: art, alt: '' }));
+  const src = state.page === 'games' && g && g.games && (g.games.find((x) => x.art) || {}).art;
+  if (src && layer.dataset.art !== src) {
+    layer.dataset.art = src;
+    layer.replaceChildren(h('img', { src, alt: '' }));
   }
-  layer.classList.toggle('on', !!art);
+  layer.classList.toggle('on', !!src);
 }
 
-function renderApp() {
+function renderApp(moved) {
   document.getElementById('app').hidden = false;
   const keep = document.activeElement && document.activeElement.dataset.k;
-  renderNav();
-  document.getElementById('main').replaceChildren((RENDER[state.page] || home)());
-  ambient();
+  renderShell();
+  renderMain(moved);
   if (keep) {
     const again = document.querySelector(`[data-k="${CSS.escape(keep)}"]`);
-    if (again) again.focus();
+    if (again && again !== document.activeElement) again.focus();
   }
 }
 
 function flowSteps(steps) {
-  return card(
-    'list progress',
+  return h(
+    'ol',
+    { class: 'rows progress' },
     steps.map((s) =>
       h(
-        'div',
+        'li',
         { class: 'row ' + s.mark },
         h('span', { class: 'mark ' + s.mark }, s.mark === 'done' && icon('check'), s.mark === 'active' && h('span', { class: 'spinner' })),
         h('div', { class: 'what' }, h('b', {}, s.name)),
@@ -483,19 +715,19 @@ function flowSteps(steps) {
 
 const badge = (glyph) => h('div', { class: 'badge' }, icon(glyph));
 const grow = () => h('div', { class: 'grow' });
+const actions = (...keys) => h('div', { class: 'actions' }, ...keys);
 
 function flowParts() {
   const f = state.flow || { stage: state.mode === 'code' || state.mode === 'repair' ? 'working' : 'ready', steps: [] };
   const m = state.mode;
   const logs = (state.hello && state.hello.logs) || 'the logs folder';
   const close = () => send({ do: 'close' });
-  const actions = (...keys) => h('div', { class: 'actions' }, ...keys);
   if (f.stage === 'failed') {
     return [
       badge('alert'),
       h('h1', {}, 'That didn’t work'),
-      card('pad', h('p', { class: 'problem' }, f.error || '')),
-      h('p', { class: 'small' }, `Details are in ${logs}.`),
+      h('p', { class: 'problem' }, f.error || ''),
+      h('p', { class: 'meta' }, `Details are in ${logs}.`),
       grow(),
       actions(button('Close', 'graphite', close), button('Try again', 'white', () => send({ do: m === 'code' ? 'code' : 'start' }), { icon: 'refresh' })),
     ];
@@ -504,16 +736,17 @@ function flowParts() {
     return [
       h('h1', {}, 'Gigaplay for PC'),
       h('p', { class: 'sub' }, 'This PC’s games and apps, on your car’s screen.'),
-      card(
-        'list',
+      h(
+        'ul',
+        { class: 'rows features' },
         [
           ['games', 'Games', 'Your Steam library, Epic and Xbox app games, or the whole desktop.'],
           ['media', 'Apps', 'Netflix, YouTube TV and more, opened on this PC.'],
           ['car', 'Your car', 'Linked with a code when setup ends.'],
-        ].map(([glyph, title, text]) => h('div', { class: 'row' }, icon(glyph), h('div', { class: 'what' }, h('b', {}, title), h('span', {}, text)))),
+        ].map(([glyph, title, text]) => h('li', { class: 'row' }, h('span', { class: 'glyph' }, icon(glyph)), h('div', { class: 'what' }, h('b', {}, title), h('span', {}, text)))),
       ),
       grow(),
-      h('p', { class: 'small' }, 'Also installs Sunshine, the open-source streaming engine, and a controller driver.'),
+      h('p', { class: 'meta' }, 'Also installs Sunshine, the open-source streaming engine, and a controller driver.'),
       actions(button('Install', 'white', () => send({ do: 'start' }))),
     ];
   }
@@ -529,14 +762,12 @@ function flowParts() {
   if (m === 'code' || (m === 'install' && f.stage === 'done')) {
     const done = f.stage === 'done';
     return [
-      h('h1', {}, m === 'install' ? 'Your PC is ready' : 'Your code'),
-      h('p', { class: 'sub' }, done ? 'Type this code in your car.' : 'Getting a code for your car…'),
-      codeBox(done ? { code: f.code } : null),
-      h('p', { class: 'sub' }, 'In the car: gigaplay.app, then PC. Type it within an hour; your car stays linked after that.'),
+      h('h1', {}, m === 'install' ? 'Your PC is ready' : 'Link a car'),
+      h('p', { class: 'sub' }, done ? 'In the car, open gigaplay.app, tap PC, and type this code.' : 'Getting a code for your car…'),
+      codeBlock(done ? { code: f.code } : null, m === 'code' ? () => send({ do: 'code' }) : null),
+      h('p', { class: 'meta' }, 'It works for an hour. Your car stays linked after that.'),
       grow(),
-      m === 'install'
-        ? actions(button('Done', 'white', () => send({ do: 'finish' })))
-        : actions(button('New code', 'graphite', () => send({ do: 'code' }), { icon: 'refresh', waiting: !done }), button('Done', 'white', close, { disabled: !done })),
+      actions(m === 'install' ? button('Done', 'white', () => send({ do: 'finish' })) : button('Done', 'white', close, { disabled: !done })),
     ];
   }
   if (f.stage === 'done') {
@@ -561,16 +792,16 @@ function renderFlow() {
   const flow = document.getElementById('flow');
   flow.hidden = false;
   const keep = document.activeElement && document.activeElement.dataset.k;
-  const brand = h('div', { class: 'brand' }, h('img', { src: 'mark.svg', alt: '', width: 28, height: 28 }), h('span', {}, 'Gigaplay'));
-  flow.replaceChildren(page(brand, ...flowParts()));
+  renderBar('flow-bar', true);
+  document.getElementById('flow-page').replaceChildren(...flowParts());
   if (keep) {
     const again = flow.querySelector(`[data-k="${CSS.escape(keep)}"]`);
     if (again) again.focus();
   }
 }
 
-function render() {
-  if (state.mode === 'app') renderApp();
+function render(moved) {
+  if (state.mode === 'app') renderApp(moved);
   else renderFlow();
 }
 
@@ -582,9 +813,24 @@ window.gigaplay = {
       case 'hello':
         state.hello = m;
         break;
+      case 'window':
+        state.win = { maximized: !!m.maximized, mica: !!m.mica, hover: m.hover || null, pressed: !!m.pressed };
+        document.documentElement.classList.toggle('mica', !!m.mica);
+        break;
       case 'status':
         state.status = m;
         if (m.playing && !state.games) askGames();
+        break;
+      case 'services':
+        state.services = Object.fromEntries((m.services || []).map((s) => [s.id, s.state]));
+        for (const id of Object.keys(state.signing)) if (state.signing[id] !== 'waiting') delete state.signing[id];
+        break;
+      case 'signed_in':
+        state.signing[m.app] = m.error ? { error: m.error } : 'open';
+        break;
+      case 'cars':
+        state.cars = Array.isArray(m.cars) ? m.cars : m.error ? { error: m.error } : null;
+        state.unlinking = null;
         break;
       case 'code':
         state.code = m.error ? { error: m.error } : { code: m.code };
@@ -599,12 +845,10 @@ window.gigaplay = {
         break;
       case 'unlinked':
         state.unlinked = m;
+        if (m.ok) askCars();
         break;
       case 'games':
         state.games = m;
-        break;
-      case 'signed_in':
-        state.signed[m.app] = m.error ? { error: m.error } : 'ok';
         break;
       case 'settings':
         state.settings = m;
@@ -627,7 +871,34 @@ window.gigaplay = {
   },
 };
 
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !(state.menu || state.arming)) return;
+  state.menu = false;
+  state.arming = null;
+  render();
+});
+
+document.addEventListener(
+  'click',
+  (e) => {
+    const menu = state.menu && !e.target.closest('#device');
+    const armed = state.arming && !e.target.closest('.danger');
+    if (menu) state.menu = false;
+    if (armed) state.arming = null;
+    if (menu || armed) setTimeout(render);
+  },
+  true,
+);
+
+addEventListener('resize', () => render());
+addEventListener('blur', () => document.documentElement.classList.add('away'));
+addEventListener('focus', () => {
+  document.documentElement.classList.remove('away');
+  if (state.mode === 'app' && state.page === 'apps') askServices();
+});
+
 function start() {
+  if (!USES[state.page]) state.page = 'apps';
   render();
   send({ do: 'ready' });
   if (state.mode === 'app') go(state.page);
