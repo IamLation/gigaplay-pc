@@ -806,7 +806,7 @@ impl eframe::App for App {
                             ctx.request_repaint_after(Duration::from_secs_f64((t + 2.0 - time).max(0.0)));
                         }
                         let (x, top, w) = (s.x(), s.top(), s.width());
-                        look::centred(&painter, pos2(x, top + BODY + 96.0 + 16.0), "In the car: gigaplay.app, then Games. Type it within an hour; your car stays linked after that.", look::medium(15.0), FG_2, w, 1.3);
+                        look::centred(&painter, pos2(x, top + BODY + 96.0 + 16.0), "In the car: gigaplay.app, then PC. Type it within an hour; your car stays linked after that.", look::medium(15.0), FG_2, w, 1.3);
                         if mode == Mode::Install {
                             if s.keys(keys, KEY_M, vec![("done", Key::new("Done", Kind::White))]).is_some() {
                                 crate::install::open_app();

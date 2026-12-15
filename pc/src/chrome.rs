@@ -2,9 +2,13 @@
 //! signed-in person when the car starts one of its apps. Chrome of its own: its own profile under
 //! %LOCALAPPDATA%\Gigaplay\Chrome, so sign-ins stay there and the person's own Chrome is untouched;
 //! graphics acceleration off in that profile only (with it on, Chrome draws protected video where
-//! screen capture can't see it, and the car gets black); full screen, without the address bar. It
-//! closes with the stream: Chrome runs in a job that ends when this process does, and Sunshine ends
-//! this process when the car stops.
+//! screen capture can't see it, and the car gets black); full screen, without the address bar.
+//!
+//! It closes with the stream, gently: Sunshine runs `close-app` (the app's undo step) when the car
+//! stops, which closes Chrome's windows the way their X does and waits for it to exit, so it saves
+//! the person's sign-ins (Chrome writes new ones to disk only now and then: killed right after
+//! signing in, the sign-in was lost and the next drive asked again). Then Sunshine ends this
+//! process, and the job ends anything of Chrome's still running.
 
 use std::{
     fs,
@@ -29,9 +33,67 @@ pub fn open(args: &[String]) -> Result<()> {
         tracing::warn!("Chrome's own setting: {err:#}");
     }
     let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
+    let _ = fs::write(pid_file(), child.id().to_string());
     let _job = job::ending_with_us(&child);
     child.wait().context("wait for Chrome")?;
     Ok(())
+}
+
+/// Where the Chrome this program opened is noted (its process id), for `close-app`.
+fn pid_file() -> PathBuf {
+    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join(r"Gigaplay\chrome.pid")
+}
+
+/// `gigaplay-pc.exe close-app`, Sunshine's undo step when the car stops: closes the Chrome that
+/// `open-app` opened the way its windows' X does and waits for it to exit (10 s at most), so it
+/// saves its sign-ins. Never fails: Sunshine ends what is left after it.
+pub fn close() {
+    let Some(pid) = fs::read_to_string(pid_file()).ok().and_then(|t| t.trim().parse::<u32>().ok()) else { return };
+    let _ = fs::remove_file(pid_file());
+    let Some(process) = process::open(pid) else { return };
+    let mut asked = 0;
+    win::each_window(|window| {
+        if win::window_process(window) == pid {
+            process::close_window(window);
+            asked += 1;
+        }
+        true
+    });
+    if asked > 0 && !process.wait(std::time::Duration::from_secs(10)) {
+        tracing::warn!("Chrome didn't close within 10 s; Sunshine ends it");
+    }
+}
+
+mod process {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+    };
+
+    pub struct Process(HANDLE);
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    impl Process {
+        /// Waits for it to exit: true once it has.
+        pub fn wait(&self, at_most: std::time::Duration) -> bool {
+            unsafe { WaitForSingleObject(self.0, at_most.as_millis() as u32) == WAIT_OBJECT_0 }
+        }
+    }
+
+    pub fn open(pid: u32) -> Option<Process> {
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        (!handle.is_null()).then_some(Process(handle))
+    }
+
+    pub fn close_window(window: HWND) {
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
+    }
 }
 
 /// Only an https address of a sensible length, with nothing that could break out of its argument.

@@ -78,6 +78,11 @@ fn main() {
         }
         "steam-game" => steam::launch(&args[1..]),
         "open-app" => chrome::open(&args[1..]),
+        // Sunshine runs this when the car stops an app: it must never fail.
+        "close-app" => {
+            chrome::close();
+            Ok(())
+        }
         "uninstall" => install::uninstall(&ui::Progress::headless()),
         "version" => {
             println!("{VERSION}");

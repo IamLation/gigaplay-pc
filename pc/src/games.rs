@@ -301,6 +301,8 @@ fn site_app(name: &str, url: &str) -> Value {
         "cmd": format!("{} open-app \"{url}\"", this_program()),
         "auto-detach": true,
         "wait-all": true,
+        // (closed gently first, so it saves its sign-ins: chrome.rs)
+        "prep-cmd": [{ "do": "", "undo": format!("{} close-app", this_program()) }],
         "index": -1,
     })
 }
@@ -319,8 +321,18 @@ pub async fn add_site(state: &State, name: &str, url: &str) -> Result<String> {
         anyhow::bail!("Sunshine here wasn't set up by Gigaplay");
     }
     let apps = sunshine_apps(state).await.context("read Sunshine's apps")?;
-    if let Some(app) = apps.iter().find(|a| site_of(a) == Some(url)) {
-        return Ok(app.get("name").and_then(Value::as_str).unwrap_or(name).to_string());
+    if let Some(i) = apps.iter().position(|a| site_of(a) == Some(url)) {
+        let named = apps[i].get("name").and_then(Value::as_str).unwrap_or(name).to_string();
+        // (one an earlier version added, without today's steps: brought up to date, its name kept)
+        let now = site_app(&named, url);
+        if apps[i].get("cmd") != now.get("cmd") || apps[i].get("prep-cmd") != now.get("prep-cmd") {
+            let mut app = apps[i].clone();
+            app["cmd"] = now["cmd"].clone();
+            app["prep-cmd"] = now["prep-cmd"].clone();
+            app["index"] = json!(i);
+            save(state, &app).await?;
+        }
+        return Ok(named);
     }
     let name = free_name(&apps, name, "Gigaplay", None);
     save(state, &site_app(&name, url)).await?;
