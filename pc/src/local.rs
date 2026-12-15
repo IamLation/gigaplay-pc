@@ -35,6 +35,10 @@ pub enum Ask {
     UpdatesOff,
     /// Ends every car's link to this PC (the media server's unlink_all).
     UnlinkAll,
+    /// The cars linked to this PC, from the media server.
+    Cars,
+    /// Ends one car's link to this PC.
+    Unlink,
     Games,
     Logs,
     InstallUpdate,
@@ -43,6 +47,21 @@ pub enum Ask {
 #[derive(Serialize, Deserialize)]
 struct Request {
     ask: Ask,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    car: Option<String>,
+}
+
+/// A car linked to this PC, as the media server lists it: `label` and `linked` are null for a
+/// link made before it kept them.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Car {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub linked: Option<String>,
+    #[serde(default)]
+    pub used: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -109,6 +128,8 @@ pub struct Status {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub games: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cars: Option<Vec<Car>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -138,6 +159,7 @@ fn status() -> Status {
         update: crate::update::pending(),
         games: None,
         logs: None,
+        cars: None,
         code: None,
         error: None,
     }
@@ -176,8 +198,8 @@ async fn code<F: Future<Output = Result<String>>>(fetch: impl FnOnce() -> F) -> 
 }
 
 async fn answer(line: &str) -> Status {
-    let ask = match serde_json::from_str::<Request>(line) {
-        Ok(request) => request.ask,
+    let (ask, car) = match serde_json::from_str::<Request>(line) {
+        Ok(request) => (request.ask, request.car),
         Err(err) => return Status { error: Some(format!("unreadable question: {err}")), ..status() },
     };
     match ask {
@@ -196,6 +218,19 @@ async fn answer(line: &str) -> Status {
             info!("asked from this PC's Gigaplay window: unlink all cars");
             return match agent::unlink_all().await {
                 Ok(cars) => Status { unlinked: Some(cars), ..status() },
+                Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
+            };
+        }
+        Ask::Cars => {
+            return match agent::cars().await {
+                Ok(cars) => Status { cars, ..status() },
+                Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
+            };
+        }
+        Ask::Unlink => {
+            info!("asked from this PC's Gigaplay window: unlink a car");
+            return match agent::unlink(car.as_deref().unwrap_or_default()).await {
+                Ok(cars) => Status { unlinked: cars, ..status() },
                 Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
             };
         }
@@ -298,6 +333,14 @@ async fn reply(pipe: NamedPipeServer) -> Result<()> {
 /// Blocks for as long as the service takes, so never on the window's own thread. An error
 /// means the service isn't running.
 pub fn ask(ask: Ask) -> Result<Status> {
+    send(Request { ask, car: None })
+}
+
+pub fn unlink(car: &str) -> Result<Status> {
+    send(Request { ask: Ask::Unlink, car: Some(car.to_string()) })
+}
+
+fn send(request: Request) -> Result<Status> {
     let deadline = Instant::now() + Duration::from_millis(1500);
     let mut pipe = loop {
         match std::fs::OpenOptions::new().read(true).write(true).open(PIPE) {
@@ -307,7 +350,7 @@ pub fn ask(ask: Ask) -> Result<Status> {
             Err(err) => return Err(err).context("Gigaplay's service isn't answering"),
         }
     };
-    let mut question = serde_json::to_vec(&Request { ask })?;
+    let mut question = serde_json::to_vec(&request)?;
     question.push(b'\n');
     pipe.write_all(&question)?;
     let mut line = String::new();
@@ -373,9 +416,15 @@ mod tests {
 
     #[test]
     fn questions_and_answers_are_one_line_each() {
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::End }).unwrap(), r#"{"ask":"end"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn }).unwrap(), r#"{"ask":"awake_on"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff }).unwrap(), r#"{"ask":"awake_off"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None }).unwrap(), r#"{"ask":"end"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None }).unwrap(), r#"{"ask":"awake_on"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None }).unwrap(), r#"{"ask":"awake_off"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()) }).unwrap(), r#"{"ask":"unlink","car":"0d52"}"#);
+        let cars = Status {
+            cars: Some(vec![Car { id: "a1".into(), label: None, linked: None, used: Some("2026-12-14T00:00:00.000Z".into()) }]),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::from_str::<Status>(&serde_json::to_string(&cars).unwrap()).unwrap(), cars);
         let s = Status { v: "0.2.40".into(), stream: Stream::Left, closes_in: Some(540), sunshine: Part::Running, ..Default::default() };
         let line = serde_json::to_string(&s).unwrap();
         assert!(!line.contains('\n') && !line.contains("error"), "{line}");
@@ -388,5 +437,9 @@ mod tests {
         let s = runtime.block_on(answer(r#"{"ask":"dance"}"#));
         assert!(s.error.is_some_and(|e| e.contains("unreadable question")) && s.code.is_none());
         assert_eq!(s.v, crate::VERSION);
+        let offline = runtime.block_on(answer(r#"{"ask":"cars"}"#));
+        assert!(offline.cars.is_none() && offline.error.is_some_and(|e| e.contains("isn't connected")), "not connected: says so");
+        let unlink = runtime.block_on(answer(r#"{"ask":"unlink","car":"0d52"}"#));
+        assert!(unlink.unlinked.is_none() && unlink.error.is_some());
     }
 }

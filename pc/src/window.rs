@@ -13,19 +13,16 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::{
-        Dwm::{DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
-        Gdi::CreateSolidBrush,
-    },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow},
         WindowsAndMessaging::{
             CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetMessageW,
             GetWindowLongPtrW, ICON_BIG, ICON_SMALL, IDC_ARROW, IMAGE_ICON, IsIconic, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LoadCursorW, LoadImageW, MINMAXINFO,
-            MSG, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
-            SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE, WM_CREATE,
-            WM_DPICHANGED, WM_GETMINMAXINFO, WM_SETICON, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+            MSG, PostMessageW, PostQuitMessage, RegisterClassW, SIZE_MINIMIZED, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+            SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE,
+            WM_CREATE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WNDCLASSW, WS_CAPTION,
+            WS_MINIMIZEBOX, WS_OVERLAPPED, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
         },
     },
 };
@@ -35,7 +32,7 @@ use wry::{
     raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle},
 };
 
-use crate::{bridge::FromPage, win};
+use crate::{bridge::FromPage, frame, win};
 
 const CLASS: &str = "GigaplayApp";
 pub const ORIGIN: &str = "https://gigaplay.localhost/";
@@ -180,6 +177,21 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             }
             0
         }
+        WM_NCCALCSIZE => frame::calc_size(window, wparam, lparam),
+        WM_SIZE => {
+            if wparam != SIZE_MINIMIZED as usize {
+                frame::sized(window);
+            }
+            0
+        }
+        WM_SETTINGCHANGE => {
+            frame::settings_changed();
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        WM_ERASEBKGND => {
+            frame::erase(window, wparam as _);
+            1
+        }
         WM_DPICHANGED => {
             let to = unsafe { &*(lparam as *const RECT) };
             unsafe { SetWindowPos(window, std::ptr::null_mut(), to.left, to.top, to.right - to.left, to.bottom - to.top, SWP_NOZORDER | SWP_NOACTIVATE) };
@@ -203,7 +215,6 @@ fn register_class() {
         info.lpfnWndProc = Some(on_message);
         info.hInstance = GetModuleHandleW(std::ptr::null());
         info.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_ARROW);
-        info.hbrBackground = CreateSolidBrush(0x0010_0d0c);
         info.lpszClassName = class.as_ptr();
         RegisterClassW(&info);
     }
@@ -215,7 +226,7 @@ fn create(shape: &Shape, min: &'static (i32, i32)) -> Result<HWND> {
     let dpi = unsafe { GetDpiForSystem() }.max(96);
     let mut frame = RECT { left: 0, top: 0, right: scaled(shape.size.0, dpi), bottom: scaled(shape.size.1, dpi) };
     unsafe { AdjustWindowRectExForDpi(&mut frame, style, 0, 0, dpi) };
-    let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+    let (w, h) = (frame.right - frame.left, frame.bottom);
     let mut area = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
     unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut area as *mut RECT as *mut _, 0) };
     let (w, h) = (w.min(area.right - area.left), h.min(area.bottom - area.top));
@@ -240,17 +251,12 @@ fn create(shape: &Shape, min: &'static (i32, i32)) -> Result<HWND> {
     if window.is_null() {
         bail!("couldn't make the window: {}", std::io::Error::last_os_error());
     }
-    dress(window);
+    icons(window);
     Ok(window)
 }
 
-fn dress(window: HWND) {
-    let dark: i32 = 1;
-    let ink: u32 = 0x0010_0d0c;
-    let size = std::mem::size_of::<u32>() as u32;
+fn icons(window: HWND) {
     unsafe {
-        DwmSetWindowAttribute(window, DWMWA_USE_IMMERSIVE_DARK_MODE as _, &dark as *const i32 as *const _, size);
-        DwmSetWindowAttribute(window, DWMWA_CAPTION_COLOR as _, &ink as *const u32 as *const _, size);
         let module = GetModuleHandleW(std::ptr::null());
         for (which, big) in [(ICON_BIG, true), (ICON_SMALL, false)] {
             let side = if big { 0 } else { 16 };
@@ -279,6 +285,7 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
     let min: &'static (i32, i32) = Box::leak(Box::new(shape.min));
     let window = create(&shape, min)?;
     WINDOW.store(window, Ordering::SeqCst);
+    let mica = frame::dress(window, shape.resizable);
 
     let mut context = WebContext::new(Some(data_dir()?));
     let built = WebViewBuilder::new_with_web_context(&mut context)
@@ -289,13 +296,20 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
                 return;
             }
             let Some(message) = crate::bridge::parse(request.body()) else { return };
-            if message == FromPage::Ready {
+            if let FromPage::Window { act, max } = message {
+                return frame::act(window, act, max);
+            }
+            let ready = message == FromPage::Ready;
+            if ready {
                 if let Ok(mut outbox) = OUTBOX.lock() {
                     outbox.clear();
                 }
                 READY.store(true, Ordering::SeqCst);
             }
             on_page(message);
+            if ready {
+                send(frame::message(frame::look()));
+            }
         })
         .with_navigation_handler(|url| url.starts_with(ORIGIN))
         .with_new_window_req_handler(|url, _| {
@@ -304,6 +318,7 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
             }
             NewWindowResponse::Deny
         })
+        .with_transparent(mica)
         .with_background_color((12, 13, 16, 255))
         .with_devtools(false)
         .with_https_scheme(true)
@@ -319,6 +334,7 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
             bail!("WebView2 {} didn't start: {err}", runtime.version_text());
         }
     };
+    frame::attach(window);
     to_front(window);
 
     let mut message: MSG = unsafe { std::mem::zeroed() };

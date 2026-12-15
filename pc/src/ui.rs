@@ -11,7 +11,7 @@ use crate::{
 
 pub const TITLE: &str = "Gigaplay";
 
-const APP: window::Shape = window::Shape { title: TITLE, size: (960, 640), min: (820, 560), resizable: true };
+const APP: window::Shape = window::Shape { title: TITLE, size: (960, 640), min: (640, 480), resizable: true };
 const SETUP: window::Shape = window::Shape { title: "Gigaplay for PC", size: (560, 600), min: (560, 600), resizable: false };
 
 /// Unlink all cars, from the tray: asked first, then said what happened.
@@ -316,7 +316,7 @@ fn run_window(code: bool) -> Result<()> {
     let theirs = link.clone();
     let opened = window::run(
         APP,
-        &format!("index.html?mode=app&page={}", if code { "cars" } else { "home" }),
+        &format!("index.html?mode=app&page={}", if code { "cars" } else { "apps" }),
         move |request| on_app_page(&theirs, request),
         |code| window::send(json!({ "kind": "go", "page": if code { "cars" } else { "" } })),
     );
@@ -390,6 +390,13 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
             let (ok, text) = bridge::unlinked(local::ask(Ask::UnlinkAll));
             json!({ "kind": "unlinked", "ok": ok, "text": text })
         }),
+        FromPage::Cars => answer(|| bridge::cars(local::ask(Ask::Cars))),
+        FromPage::Unlink { id } => answer(move || {
+            if let Err(err) = local::unlink(&id) {
+                tracing::warn!("unlink a car: {err:#}");
+            }
+            bridge::cars(local::ask(Ask::Cars))
+        }),
         FromPage::Games => answer(|| match local::ask(Ask::Games) {
             Ok(status) if bridge::too_old(&status) => {
                 json!({ "kind": "games", "error": "Gigaplay’s service is still the earlier version. Try again in a minute, or restart the PC." })
@@ -397,10 +404,18 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
             Ok(status) => bridge::games(&status.games.unwrap_or_default()),
             Err(_) => json!({ "kind": "games", "error": "Gigaplay’s service isn’t running. Repair starts it again." }),
         }),
+        FromPage::Services => crate::signins::asked(),
         FromPage::SignIn { app } => answer(move || {
             let opened = bridge::site(&app).ok_or_else(|| anyhow::anyhow!("not one of the car's apps")).and_then(crate::chrome::sign_in);
+            if let Ok(desk) = opened {
+                std::thread::spawn(move || {
+                    crate::chrome::wait_for(desk);
+                    crate::signins::check_now();
+                });
+            }
             json!({ "kind": "signed_in", "app": app, "error": opened.err().map(|err| format!("{err:#}")) })
         }),
+        FromPage::SignOut { app } => crate::signins::sign_out(&app),
         FromPage::StartWithWindows { on } => {
             let set = crate::app::set_start_with_windows(on);
             if let Err(err) = &set {
@@ -426,7 +441,7 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
         }
         FromPage::Open { url } => open(&url),
         FromPage::Close => window::close(),
-        FromPage::Start | FromPage::Finish => {}
+        FromPage::Start | FromPage::Finish | FromPage::Window { .. } => {}
     }
 }
 

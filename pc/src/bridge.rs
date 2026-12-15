@@ -59,16 +59,30 @@ impl PageAsk {
     }
 }
 
-#[derive(Deserialize, Debug, PartialEq, Eq)]
+#[derive(Deserialize, Debug, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowAct {
+    Minimize,
+    Maximize,
+    Close,
+    Caption,
+}
+
+#[derive(Deserialize, Debug, PartialEq)]
 #[serde(tag = "do", rename_all = "snake_case")]
 pub enum FromPage {
     Ready,
     Ask { ask: PageAsk },
+    Window { act: WindowAct, max: Option<crate::frame::Rect> },
     Code,
     Copy { text: String },
     UnlinkAll,
+    Cars,
+    Unlink { id: String },
     Games,
+    Services,
     SignIn { app: String },
+    SignOut { app: String },
     StartWithWindows { on: bool },
     CheckUpdates,
     OpenLogs,
@@ -154,6 +168,20 @@ pub fn games(list: &[Value]) -> Value {
     json!({ "kind": "games", "games": shown })
 }
 
+const OFFLINE: &str = "Couldn’t reach Gigaplay. Check this PC’s internet and try again.";
+const STOPPED: &str = "Gigaplay’s service isn’t running. Repair starts it again.";
+
+/// The cars linked to this PC; `cars` null when the service or the media server is too old to say.
+pub fn cars(answer: anyhow::Result<crate::local::Status>) -> Value {
+    match answer {
+        Ok(status) if too_old(&status) => json!({ "kind": "cars", "cars": null }),
+        Ok(crate::local::Status { cars: Some(cars), .. }) => json!({ "kind": "cars", "cars": cars }),
+        Ok(crate::local::Status { error: Some(_), .. }) => json!({ "kind": "cars", "cars": null, "error": OFFLINE }),
+        Ok(_) => json!({ "kind": "cars", "cars": null }),
+        Err(_) => json!({ "kind": "cars", "cars": null, "error": STOPPED }),
+    }
+}
+
 pub fn unlinked(answer: anyhow::Result<crate::local::Status>) -> (bool, String) {
     match answer {
         Ok(status) => match status.unlinked {
@@ -163,9 +191,9 @@ pub fn unlinked(answer: anyhow::Result<crate::local::Status>) -> (bool, String) 
             None if status.error.as_deref().is_some_and(|e| e.starts_with("unreadable question")) => {
                 (false, "Gigaplay’s service is still the earlier version. Try again in a minute, or restart the PC.".to_string())
             }
-            None => (false, "Couldn’t reach Gigaplay. Check this PC’s internet and try again.".to_string()),
+            None => (false, OFFLINE.to_string()),
         },
-        Err(_) => (false, "Gigaplay’s service isn’t running. Repair starts it again.".to_string()),
+        Err(_) => (false, STOPPED.to_string()),
     }
 }
 
@@ -186,7 +214,27 @@ mod tests {
         assert_eq!(parse(r#"{"do":"start_with_windows","on":false}"#), Some(FromPage::StartWithWindows { on: false }));
         assert_eq!(parse(r#"{"do":"copy","text":"482913"}"#), Some(FromPage::Copy { text: "482913".into() }));
         assert_eq!(parse(r#"{"do":"open","url":"https://gigaplay.app/"}"#), Some(FromPage::Open { url: "https://gigaplay.app/".into() }));
-        for bad in [r#"{"do":"ask","ask":"code"}"#, r#"{"do":"ask","ask":"unlink_all"}"#, r#"{"do":"format_disk"}"#, "not json", r#"{"ask":"end"}"#, ""] {
+        assert_eq!(parse(r#"{"do":"window","act":"maximize"}"#), Some(FromPage::Window { act: WindowAct::Maximize, max: None }));
+        assert_eq!(
+            parse(r#"{"do":"window","act":"caption","max":{"x":812,"y":0,"w":46,"h":32.5}}"#),
+            Some(FromPage::Window { act: WindowAct::Caption, max: Some(crate::frame::Rect { x: 812.0, y: 0.0, w: 46.0, h: 32.5 }) })
+        );
+        assert_eq!(parse(r#"{"do":"window","act":"caption","max":null}"#), Some(FromPage::Window { act: WindowAct::Caption, max: None }));
+        assert_eq!(parse(r#"{"do":"services"}"#), Some(FromPage::Services));
+        assert_eq!(parse(r#"{"do":"sign_out","app":"peacock"}"#), Some(FromPage::SignOut { app: "peacock".into() }));
+        assert_eq!(parse(r#"{"do":"cars"}"#), Some(FromPage::Cars));
+        assert_eq!(parse(r#"{"do":"unlink","id":"0d52521379b0eeea"}"#), Some(FromPage::Unlink { id: "0d52521379b0eeea".into() }));
+        for bad in [
+            r#"{"do":"ask","ask":"code"}"#,
+            r#"{"do":"ask","ask":"unlink_all"}"#,
+            r#"{"do":"format_disk"}"#,
+            "not json",
+            r#"{"ask":"end"}"#,
+            "",
+            r#"{"do":"window","act":"fullscreen"}"#,
+            r#"{"do":"window","act":"caption","max":{"x":"812"}}"#,
+            r#"{"do":"unlink"}"#,
+        ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
         assert_eq!(parse(&format!(r#"{{"do":"copy","text":"{}"}}"#, "x".repeat(5000))), None, "too long");
@@ -282,6 +330,21 @@ mod tests {
         ] {
             assert!(!may_open(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_linked_cars_or_why_not() {
+        use crate::local::Car;
+        let car = Car { id: "0d52521379b0eeea".into(), label: Some("Tesla".into()), linked: Some("2026-12-15T02:00:00.000Z".into()), used: None };
+        let listed = cars(Ok(Status { cars: Some(vec![car]), ..Default::default() }));
+        assert_eq!(
+            listed,
+            json!({ "kind": "cars", "cars": [{ "id": "0d52521379b0eeea", "label": "Tesla", "linked": "2026-12-15T02:00:00.000Z", "used": null }] })
+        );
+        assert_eq!(cars(Ok(Status::default())), json!({ "kind": "cars", "cars": null }), "a media server too old to say");
+        assert_eq!(cars(Ok(Status { error: Some("unreadable question: x".into()), ..Default::default() })), json!({ "kind": "cars", "cars": null }));
+        assert_eq!(cars(Ok(Status { error: Some("offline".into()), ..Default::default() }))["error"], OFFLINE);
+        assert_eq!(cars(Err(anyhow::anyhow!("no pipe")))["error"], STOPPED);
     }
 
     #[test]

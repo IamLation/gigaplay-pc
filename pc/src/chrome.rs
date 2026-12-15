@@ -5,6 +5,8 @@
 //! screen capture can't see it, and the car gets black); full screen, without the address bar.
 //!
 //! `sign_in` opens the same profile at the desk; the car's Chrome closes that one first, or it would only hand it the address.
+//! `headless` opens it with no window for the sign-in check (`crate::signins`); the car's and the
+//! desk's Chrome end that one first, for the same reason.
 //!
 //! It closes with the stream, gently: Sunshine runs `close-app` (the app's undo step) when the car
 //! stops, which closes Chrome's windows the way their X does and waits for it to exit, so it saves
@@ -14,14 +16,22 @@
 
 use std::{
     fs,
+    io::{PipeReader, PipeWriter},
+    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    sync::Mutex,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::win;
+use crate::{devtools::Devtools, win};
+
+/// Chrome starts from this process one at a time: the check's pipe ends are inheritable only
+/// while its Chrome starts.
+static SPAWN: Mutex<()> = Mutex::new(());
 
 pub fn open(args: &[String]) -> Result<()> {
     let url = args.first().map(String::as_str).unwrap_or_default();
@@ -29,6 +39,7 @@ pub fn open(args: &[String]) -> Result<()> {
         bail!("not an https address");
     }
     let (chrome, profile) = ready()?;
+    end_check();
     close_by(&desk_pid_file());
     let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
     let _ = fs::write(pid_file(), child.id().to_string());
@@ -51,16 +62,98 @@ pub fn installed() -> bool {
     find().is_some()
 }
 
-pub fn sign_in(url: &str) -> Result<()> {
+/// → the process id of the desk's Chrome, which exits when the person closes it
+pub fn sign_in(url: &str) -> Result<u32> {
     if !fit(url) {
         bail!("not an https address");
     }
     let (chrome, profile) = ready()?;
-    let child = Command::new(&chrome).args(desk_arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
-    if !read_pid(&desk_pid_file()).is_some_and(is_chrome) {
-        let _ = fs::write(desk_pid_file(), child.id().to_string());
+    end_check();
+    let child = {
+        let _spawning = SPAWN.lock();
+        Command::new(&chrome).args(desk_arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?
+    };
+    if let Some(desk) = read_pid(&desk_pid_file()).filter(|&pid| is_chrome(pid)) {
+        return Ok(desk);
     }
+    let _ = fs::write(desk_pid_file(), child.id().to_string());
+    Ok(child.id())
+}
+
+/// Waits until the process `pid` has exited.
+pub fn wait_for(pid: u32) {
+    if let Some(process) = process::open(pid) {
+        process.wait(Duration::from_millis(u64::from(u32::MAX)));
+    }
+}
+
+/// Chrome on Gigaplay's profile with no window, for DevTools: ended within `within` whatever happens.
+pub struct Headless {
+    pub devtools: Devtools<PipeReader, PipeWriter>,
+    child: Child,
+    _job: Option<job::Job>,
+}
+
+impl Headless {
+    /// Closes Chrome as its Exit does, so what changed is saved, and waits for it.
+    pub fn close(mut self) {
+        let _ = self.devtools.call::<serde_json::Value>(None, "Browser.close", json!({}));
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for Headless {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if read_pid(&check_pid_file()) == Some(self.child.id()) {
+            let _ = fs::remove_file(check_pid_file());
+        }
+    }
+}
+
+pub fn headless(within: Duration) -> Result<Headless> {
+    let (chrome, profile) = ready()?;
+    if in_use(&profile) {
+        bail!("Chrome has Gigaplay's profile open");
+    }
+    let _spawning = SPAWN.lock();
+    let (from_chrome, chrome_writes) = std::io::pipe()?;
+    let (chrome_reads, to_chrome) = std::io::pipe()?;
+    for end in [chrome_reads.as_raw_handle(), chrome_writes.as_raw_handle()] {
+        inheritable(end)?;
+    }
+    let args = headless_arguments(&profile, chrome_reads.as_raw_handle() as usize, chrome_writes.as_raw_handle() as usize);
+    let child = Command::new(&chrome)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {}", chrome.display()))?;
+    drop((chrome_reads, chrome_writes));
+    let _ = fs::write(check_pid_file(), child.id().to_string());
+    let job = job::ending_with_us(&child);
+    let pid = child.id();
+    std::thread::spawn(move || {
+        std::thread::sleep(within);
+        if read_pid(&check_pid_file()) == Some(pid) {
+            end_check();
+        }
+    });
+    Ok(Headless { devtools: Devtools::new(from_chrome, to_chrome), child, _job: job })
+}
+
+fn inheritable(handle: std::os::windows::io::RawHandle) -> Result<()> {
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    let set = unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+    anyhow::ensure!(set != 0, "pipe for Chrome: {}", std::io::Error::last_os_error());
     Ok(())
+}
+
+/// Chrome holds `lockfile` in its profile, unshared, while it runs.
+fn in_use(profile: &Path) -> bool {
+    fs::OpenOptions::new().write(true).open(profile.join("lockfile")).is_err_and(|err| err.kind() != std::io::ErrorKind::NotFound)
 }
 
 /// Where the Chrome this program opened is noted (its process id), for `close-app`.
@@ -70,6 +163,19 @@ fn pid_file() -> PathBuf {
 
 fn desk_pid_file() -> PathBuf {
     pid_file().with_file_name("chrome-desk.pid")
+}
+
+fn check_pid_file() -> PathBuf {
+    pid_file().with_file_name("chrome-check.pid")
+}
+
+/// The sign-in check's Chrome ends at once: it has no window to close and nothing of its own to save.
+fn end_check() {
+    let Some(pid) = read_pid(&check_pid_file()) else { return };
+    let _ = fs::remove_file(check_pid_file());
+    if is_chrome(pid) {
+        process::end(pid);
+    }
 }
 
 /// A noted process id may since name another program.
@@ -111,7 +217,7 @@ fn close_by(file: &Path) {
 mod process {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
-        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject},
         UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
     };
 
@@ -138,6 +244,16 @@ mod process {
     pub fn close_window(window: HWND) {
         unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
     }
+
+    pub fn end(pid: u32) {
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+        if handle.is_null() {
+            return;
+        }
+        let process = Process(handle);
+        unsafe { TerminateProcess(process.0, 1) };
+        process.wait(std::time::Duration::from_secs(5));
+    }
 }
 
 /// Only an https address of a sensible length, with nothing that could break out of its argument.
@@ -159,6 +275,12 @@ fn profile_arguments(profile: &Path) -> Vec<String> {
 fn arguments(profile: &Path, url: &str) -> Vec<String> {
     let mut args = profile_arguments(profile);
     args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into(), format!("--app={url}")]);
+    args
+}
+
+fn headless_arguments(profile: &Path, reads: usize, writes: usize) -> Vec<String> {
+    let mut args = profile_arguments(profile);
+    args.extend(["--headless".into(), "--remote-debugging-pipe".into(), format!("--remote-debugging-io-pipes={reads},{writes}")]);
     args
 }
 
@@ -245,6 +367,12 @@ mod tests {
         assert!(!fit(&format!("https://a.com/{}", "a".repeat(500))));
     }
 
+    /// As Chrome opens it: for writing, others may only read.
+    fn windows_lock(path: &Path) -> fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().write(true).share_mode(1).open(path).unwrap()
+    }
+
     #[test]
     fn its_own_profile_without_acceleration() {
         let args = arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/");
@@ -259,6 +387,11 @@ mod tests {
         assert!(!desk.iter().any(|a| a == "--start-fullscreen" || a.starts_with("--app=")), "a normal window: {desk:?}");
         assert_eq!(desk.last().unwrap(), "https://www.peacocktv.com/");
 
+        let check = headless_arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), 1204, 1208);
+        assert_eq!(check[0], args[0], "the same profile, so it reads the sign-ins");
+        assert!(check.iter().any(|a| a == "--headless") && !check.iter().any(|a| a.starts_with("--remote-debugging-port")), "no window, no port");
+        assert_eq!(check.last().unwrap(), "--remote-debugging-io-pipes=1204,1208");
+
         let dir = std::env::temp_dir().join(format!("gigaplay-chrome-profile-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("Local State"), r#"{"browser":{"x":1},"hardware_acceleration_mode":{"enabled":true}}"#).unwrap();
@@ -266,6 +399,13 @@ mod tests {
         let state: Value = serde_json::from_slice(&fs::read(dir.join("Local State")).unwrap()).unwrap();
         assert_eq!(state["hardware_acceleration_mode"]["enabled"], false);
         assert_eq!(state["browser"]["x"], 1, "the rest of Chrome's state stays");
+
+        assert!(!in_use(&dir), "no lockfile: Chrome isn't running");
+        fs::write(dir.join("lockfile"), "").unwrap();
+        assert!(!in_use(&dir), "one left by a Chrome that crashed");
+        let held = windows_lock(&dir.join("lockfile"));
+        assert!(in_use(&dir), "held as Chrome holds it");
+        drop(held);
         let _ = fs::remove_dir_all(&dir);
     }
 }

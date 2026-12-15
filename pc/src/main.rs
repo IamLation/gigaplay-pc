@@ -10,8 +10,10 @@ mod bridge;
 mod chrome;
 mod closer;
 mod demand;
+mod devtools;
 mod driver;
 mod egstore;
+mod frame;
 mod games;
 mod install;
 mod keys;
@@ -21,6 +23,7 @@ mod local;
 mod pinned;
 mod session;
 mod setup;
+mod signins;
 mod sound;
 mod state;
 mod steam;
@@ -82,6 +85,7 @@ fn main() {
         }
         "steam-game" => steam::launch(&args[1..]),
         "open-app" => chrome::open(&args[1..]),
+        "sign-ins" => signins::diagnose(),
         // Sunshine runs this when the car stops an app: it must never fail.
         "close-app" => {
             chrome::close();
@@ -104,7 +108,7 @@ fn fail(cmd: &str, quiet: bool, err: anyhow::Error) -> ! {
     error!("{cmd} failed: {err:#}");
     // The installer shows what setup --quiet prints.
     eprintln!("{err:#}");
-    if !quiet && matches!(cmd, "setup" | "app" | "code" | "repair" | "install" | "uninstall-ui") {
+    if !quiet && matches!(cmd, "setup" | "app" | "code" | "repair" | "install" | "uninstall-ui" | "sign-ins") {
         ui::message("Gigaplay for PC", &format!("Something went wrong.\n\n{err:#}"));
     }
     std::process::exit(1);

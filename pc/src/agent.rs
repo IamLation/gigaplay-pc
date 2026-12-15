@@ -1,14 +1,14 @@
 use std::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc::UnboundedSender, watch},
+    sync::{mpsc::UnboundedSender, oneshot, watch},
     time::{Instant, interval, sleep},
 };
 use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
@@ -16,6 +16,7 @@ use tracing::{info, warn};
 
 use crate::{
     VERSION, games,
+    local::Car,
     session::{self, StartParams},
     state::{self, State},
     sunshine,
@@ -27,18 +28,52 @@ static SET_UP: AtomicBool = AtomicBool::new(false);
 
 static OUT: std::sync::Mutex<Option<UnboundedSender<Message>>> = std::sync::Mutex::new(None);
 
-/// Unlink all cars (the tray), waiting for the media server's answer.
-static UNLINKING: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<u64>>> = std::sync::Mutex::new(None);
+/// What this PC asked the media server, by the `r` its answer carries.
+static ASKED: std::sync::Mutex<Vec<(String, oneshot::Sender<Value>)>> = std::sync::Mutex::new(Vec::new());
+static ASKS: AtomicU64 = AtomicU64::new(0);
+
+fn forget(r: &str) -> Option<oneshot::Sender<Value>> {
+    let mut asked = ASKED.lock().ok()?;
+    let at = asked.iter().position(|(each, _)| each == r)?;
+    Some(asked.swap_remove(at).1)
+}
+
+/// Asks the media server and waits for its answer: nothing within `within` is a server too old to know the question.
+async fn ask_server(mut question: Value, within: Duration) -> Result<Option<Value>> {
+    let r = format!("pc{}", ASKS.fetch_add(1, Ordering::SeqCst));
+    question["r"] = json!(r);
+    let (answer, answered) = oneshot::channel();
+    if let Ok(mut asked) = ASKED.lock() {
+        asked.push((r.clone(), answer));
+    }
+    if !(online() && tell_server(&question)) {
+        forget(&r);
+        bail!("this PC isn't connected to Gigaplay right now");
+    }
+    let answer = tokio::time::timeout(within, answered).await.ok().and_then(Result::ok);
+    forget(&r);
+    Ok(answer)
+}
 
 /// Ends every car's link to this PC: each needs a new code to connect again. → how many cars
 pub async fn unlink_all() -> Result<u64> {
-    let (answer, answered) = tokio::sync::oneshot::channel();
-    if let Ok(mut waiting) = UNLINKING.lock() {
-        *waiting = Some(answer);
-    }
-    anyhow::ensure!(online() && tell_server(&json!({ "t": "unlink_all", "r": "unlink" })), "this PC isn't connected to Gigaplay right now");
-    let cars = tokio::time::timeout(Duration::from_secs(10), answered).await.context("Gigaplay didn't answer")?.context("Gigaplay didn't answer")?;
+    let answer = ask_server(json!({ "t": "unlink_all" }), Duration::from_secs(10)).await?.context("Gigaplay didn't answer")?;
+    let cars = answer.get("cars").and_then(Value::as_u64).unwrap_or(0);
     info!(cars, "unlinked every car");
+    Ok(cars)
+}
+
+/// The cars linked to this PC, or nothing from a media server too old to list them.
+pub async fn cars() -> Result<Option<Vec<Car>>> {
+    let answer = ask_server(json!({ "t": "cars" }), Duration::from_secs(5)).await?;
+    Ok(answer.and_then(|answer| serde_json::from_value(answer.get("cars")?.clone()).ok()))
+}
+
+/// Ends one car's link to this PC. → 1, 0 when it had none, or nothing from a media server too old to know
+pub async fn unlink(car: &str) -> Result<Option<u64>> {
+    let answer = ask_server(json!({ "t": "unlink", "car": car }), Duration::from_secs(10)).await?;
+    let cars = answer.and_then(|answer| answer.get("cars").and_then(Value::as_u64));
+    info!(?cars, "unlinked a car");
     Ok(cars)
 }
 
@@ -107,12 +142,6 @@ enum FromServer {
     },
     #[serde(rename = "update")]
     Update(UpdateInfo),
-    /// The answer to unlink_all: how many cars' links ended.
-    #[serde(rename = "unlinked")]
-    Unlinked {
-        #[serde(default)]
-        cars: u64,
-    },
     #[serde(rename = "probe")]
     Probe {
         #[serde(default)]
@@ -268,7 +297,18 @@ async fn connect(state: &State) -> Result<()> {
 }
 
 async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
-    let message = match serde_json::from_str::<FromServer>(text) {
+    let message = match serde_json::from_str::<Value>(text) {
+        Ok(message) => message,
+        Err(err) => {
+            warn!("unreadable message from the server: {err}");
+            return;
+        }
+    };
+    if let Some(answer) = message.get("r").and_then(Value::as_str).and_then(forget) {
+        let _ = answer.send(message);
+        return;
+    }
+    let message = match serde_json::from_value::<FromServer>(message) {
         Ok(message) => message,
         Err(err) => {
             warn!("unreadable message from the server: {err}");
@@ -281,11 +321,6 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
     match message {
         FromServer::Ok { update: Some(info) } | FromServer::Update(info) => offer_update(state, info),
         FromServer::Ok { update: None } => {}
-        FromServer::Unlinked { cars } => {
-            if let Some(answer) = UNLINKING.lock().ok().and_then(|mut waiting| waiting.take()) {
-                let _ = answer.send(cars);
-            }
-        }
         FromServer::Start(params) => {
             info!(session = %params.s, w = params.w, h = params.h, fps = params.fps, kbps = params.kbps, "the car pressed Play");
             session::start(params, state.clone());
@@ -493,6 +528,19 @@ mod tests {
         let expected =
             [r"ERROR write <path>: Access is denied.", r#"opened "<path>" twice"#, r#"path: "<path>""#, "see https://gigaplay.app/pc and <path>"].join("\n");
         assert_eq!(without_paths(&text), expected);
+    }
+
+    #[test]
+    fn answers_go_to_whoever_asked() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(cars()).is_err(), "not connected: an error at once, not a wait");
+        let (answer, answered) = oneshot::channel();
+        ASKED.lock().unwrap().push(("pc-test".into(), answer));
+        let (out, _) = tokio::sync::mpsc::unbounded_channel();
+        let said = r#"{"t":"cars","r":"pc-test","cars":[{"id":"a1","label":"Tesla","linked":"2026-12-15T00:00:00.000Z","used":"2026-12-15T00:00:00.000Z"}]}"#;
+        runtime.block_on(handle(said, &State::default(), &out));
+        assert_eq!(runtime.block_on(answered).unwrap()["cars"][0]["label"], "Tesla");
+        assert!(forget("pc-test").is_none(), "answered once");
     }
 
     #[test]
