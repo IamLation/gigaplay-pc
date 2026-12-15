@@ -4,15 +4,16 @@
 //! graphics acceleration off in that profile only (with it on, Chrome draws protected video where
 //! screen capture can't see it, and the car gets black); full screen, without the address bar.
 //!
-//! `sign_in` opens the same profile at the desk; the car's Chrome closes that one first, or it would only hand it the address.
+//! One app at a time: opening one first closes Chrome on the profile, whatever it shows (the last
+//! app, the desk's sign-in). A second start would only hand the running Chrome its address and exit,
+//! leaving the last app playing full screen and nothing for `close-app` to find.
 //! `headless` opens it with no window for the sign-in check (`crate::signins`); the car's and the
 //! desk's Chrome end that one first, for the same reason.
 //!
 //! It closes with the stream, gently: Sunshine runs `close-app` (the app's undo step) when the car
 //! stops, which closes Chrome's windows the way their X does and waits for it to exit, so it saves
 //! the person's sign-ins (Chrome writes new ones to disk only now and then: killed right after
-//! signing in, the sign-in was lost and the next drive asked again). Then Sunshine ends this
-//! process, and the job ends anything of Chrome's still running.
+//! signing in, the sign-in was lost and the next drive asked again); one a page holds open is ended.
 
 use std::{
     fs,
@@ -40,7 +41,7 @@ pub fn open(args: &[String]) -> Result<()> {
     }
     let (chrome, profile) = ready()?;
     end_check();
-    close_by(&desk_pid_file());
+    quit(&profile);
     let mut child = Command::new(&chrome).args(arguments(&profile, url)).spawn().with_context(|| format!("start {}", chrome.display()))?;
     let _ = fs::write(pid_file(), child.id().to_string());
     let _job = job::ending_with_us(&child);
@@ -48,9 +49,13 @@ pub fn open(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn profile_dir() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var("LOCALAPPDATA").context("no local app data folder")?).join(r"Gigaplay\Chrome"))
+}
+
 fn ready() -> Result<(PathBuf, PathBuf)> {
     let chrome = find().context("Chrome isn't installed on this PC")?;
-    let profile = PathBuf::from(std::env::var("LOCALAPPDATA").context("no local app data folder")?).join(r"Gigaplay\Chrome");
+    let profile = profile_dir()?;
     fs::create_dir_all(&profile).with_context(|| format!("make {}", profile.display()))?;
     if let Err(err) = acceleration_off(&profile) {
         tracing::warn!("Chrome's own setting: {err:#}");
@@ -187,30 +192,52 @@ fn read_pid(file: &Path) -> Option<u32> {
     fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
-/// `gigaplay-pc.exe close-app`, Sunshine's undo step when the car stops: closes the Chrome that
-/// `open-app` opened the way its windows' X does and waits for it to exit (10 s at most), so it
-/// saves its sign-ins. Never fails: Sunshine ends what is left after it.
+/// `gigaplay-pc.exe close-app`, Sunshine's undo step when the car stops. Never fails.
 pub fn close() {
-    close_by(&pid_file());
+    if let Ok(profile) = profile_dir() {
+        quit(&profile);
+    }
 }
 
-fn close_by(file: &Path) {
-    let Some(pid) = read_pid(file) else { return };
-    let _ = fs::remove_file(file);
-    if !is_chrome(pid) {
-        return;
-    }
+/// Closes Chrome on the profile, every window the way its X does, so it saves its sign-ins; ends
+/// it if it hasn't exited within 10 s (a page asking to stay holds its window open).
+fn quit(profile: &Path) {
+    let noted = read_pid(&pid_file()).filter(|&pid| is_chrome(pid));
+    let _ = fs::remove_file(pid_file());
+    let _ = fs::remove_file(desk_pid_file());
+    let Some(pid) = running(profile).or(noted) else { return };
     let Some(process) = process::open(pid) else { return };
-    let mut asked = 0;
     win::each_window(|window| {
         if win::window_process(window) == pid {
             process::close_window(window);
-            asked += 1;
         }
         true
     });
-    if asked > 0 && !process.wait(std::time::Duration::from_secs(10)) {
-        tracing::warn!("Chrome didn't close within 10 s; Sunshine ends it");
+    if !process.wait(Duration::from_secs(10)) {
+        tracing::warn!("Chrome didn't close within 10 s; ending it");
+        process::end(pid);
+    }
+}
+
+/// Chrome on `profile`, found as Chrome finds itself: its message window, titled with the profile's
+/// folder, belongs to the Chrome that owns every window opened on it.
+fn running(profile: &Path) -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowTextW, HWND_MESSAGE};
+    let class = win::wide("Chrome_MessageWindow");
+    let folder = |text: &str| text.trim_end_matches('\\').to_lowercase();
+    let want = folder(&profile.to_string_lossy());
+    let mut after = std::ptr::null_mut();
+    loop {
+        let window = unsafe { FindWindowExW(HWND_MESSAGE, after, class.as_ptr(), std::ptr::null()) };
+        if window.is_null() {
+            return None;
+        }
+        let mut title = [0u16; 1024];
+        let len = unsafe { GetWindowTextW(window, title.as_mut_ptr(), title.len() as i32) }.max(0) as usize;
+        if folder(&String::from_utf16_lossy(&title[..len])) == want {
+            return Some(win::window_process(window)).filter(|&pid| pid != 0);
+        }
+        after = window;
     }
 }
 
@@ -365,6 +392,30 @@ mod tests {
             assert!(!fit(bad), "{bad}");
         }
         assert!(!fit(&format!("https://a.com/{}", "a".repeat(500))));
+    }
+
+    #[test]
+    fn finds_chrome_by_its_profile_window() {
+        use windows_sys::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_MESSAGE, RegisterClassW, WNDCLASSW},
+        };
+        let profile = std::env::temp_dir().join(format!("gigaplay-singleton-{}", std::process::id()));
+        assert_eq!(running(&profile), None);
+        let (class, title) = (win::wide("Chrome_MessageWindow"), win::wide(&profile));
+        let window = unsafe {
+            let mut info: WNDCLASSW = std::mem::zeroed();
+            info.lpfnWndProc = Some(DefWindowProcW);
+            info.hInstance = GetModuleHandleW(std::ptr::null());
+            info.lpszClassName = class.as_ptr();
+            RegisterClassW(&info);
+            CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), info.hInstance, std::ptr::null())
+        };
+        assert!(!window.is_null());
+        let written = PathBuf::from(profile.to_string_lossy().to_uppercase() + "\\");
+        assert_eq!(running(&written), Some(std::process::id()), "its case and a trailing backslash aside");
+        unsafe { DestroyWindow(window) };
+        assert_eq!(running(&profile), None);
     }
 
     /// As Chrome opens it: for writing, others may only read.

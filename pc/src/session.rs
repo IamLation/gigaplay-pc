@@ -205,7 +205,13 @@ enum Outcome {
     Ended,
     Quality(u32),
     CloseGame,
+    NoPicture,
 }
+
+/// Sunshine woken for a stream has sent sound and no picture at all (15 Dec 2026); a new stream of
+/// the same app brings it. Tried this many times, then the car hears it ended.
+const NO_PICTURE: Duration = Duration::from_secs(6);
+const PICTURE_TRIES: u32 = 2;
 
 fn restartable(app: &str) -> bool {
     matches!(app, "Steam Big Picture" | "Desktop")
@@ -539,6 +545,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
     let mut adapt = Adapt::new(params.kbps, params.max.unwrap_or(params.kbps));
     // The first start is tried once; a resume, up to four times.
     let mut tries = 1;
+    let mut picture_tries = 0;
     let result = loop {
         let attempt = StartParams { kbps: adapt.kbps, ..params.clone() };
         let mut tried = 0;
@@ -563,6 +570,15 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
                     Ok(Outcome::Quality(kbps)) if !*stop.borrow() => {
                         info!(kbps, "changing quality");
                         continue;
+                    }
+                    Ok(Outcome::NoPicture) if !*stop.borrow() => {
+                        if picture_tries < PICTURE_TRIES {
+                            picture_tries += 1;
+                            info!(picture_tries, "starting the stream again for its picture");
+                            continue;
+                        }
+                        send_json(&out, &json!({ "t": "end", "reason": "Your PC isn't sending a picture. Try again." }));
+                        break Ok(());
                     }
                     Ok(Outcome::CloseGame) if !*stop.borrow() => {
                         quit_app(&state, Quit::Once).await;
@@ -963,6 +979,7 @@ where
     let mut frames: u64 = 0;
     let mut change: Option<u32> = None;
     let mut close_game = false;
+    let mut no_picture = false;
     let mut osk_check: Option<Instant> = None;
 
     macro_rules! stop_all {
@@ -996,6 +1013,12 @@ where
         } else {
             if !feeds.main.stream.is_alive() {
                 break;
+            }
+            if frames == 0 && now.duration_since(start) >= NO_PICTURE {
+                warn!("no picture from Sunshine in {} s", NO_PICTURE.as_secs());
+                no_picture = true;
+                stop_all!();
+                continue;
             }
             if feeds.alt.as_mut().is_some_and(|a| !a.stream.is_alive()) {
                 warn!("the second stream ended; the first one's picture again");
@@ -1254,6 +1277,7 @@ where
     }
     Ok(match change {
         _ if close_game => Outcome::CloseGame,
+        _ if no_picture => Outcome::NoPicture,
         Some(kbps) => Outcome::Quality(kbps),
         None => Outcome::Ended,
     })
