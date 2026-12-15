@@ -93,7 +93,7 @@
   const flows = {
     ready: { stage: 'ready', steps: [] },
     working: { stage: 'working', steps: marks(steps[mode] || [], 1) },
-    done: { stage: 'done', steps: marks(steps[mode] || [], 9), code: '482913' },
+    done: { stage: 'done', steps: marks(steps[mode] || [], 9), code: '7HQ4-M2XD' },
     failed: {
       stage: 'failed',
       steps: [],
@@ -154,7 +154,7 @@
           reply({ kind: 'unlinked', ok: true, text: '4 cars unlinked. Each needs a new code to connect again.' }, 300);
           break;
         case 'code':
-          reply({ kind: 'code', code: '482913' });
+          reply({ kind: 'code', code: '7HQ4-M2XD' });
           break;
         case 'games':
           reply(scene === 'nogames' ? { kind: 'games', games: [] } : { kind: 'games', games });

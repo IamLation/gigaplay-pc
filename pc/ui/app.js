@@ -383,7 +383,7 @@ function codeBlock(code, again) {
     'div',
     { class: 'code-row' },
     ready
-      ? h('output', { class: 'code', 'aria-label': 'Link code ' + ready.split('').join(' ') }, h('span', {}, ready.slice(0, 3)), h('span', {}, ready.slice(3)))
+      ? h('output', { class: 'code', 'aria-label': 'Link code ' + ready.replace('-', '').split('').join(' ') }, ready.split('-').map((half) => h('span', {}, half)))
       : h('span', { class: 'code still', 'aria-label': 'Getting a code' }),
     button(state.copied ? 'Copied' : 'Copy', 'graphite', () => send({ do: 'copy', text: ready }), { icon: state.copied ? 'check' : 'copy', disabled: !ready, k: 'copy' }),
     again && round('refresh', 'New code', again, { waiting: state.code === 'waiting' }),
