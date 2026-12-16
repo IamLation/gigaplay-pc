@@ -320,7 +320,7 @@ fn profile_arguments(profile: &Path) -> Vec<String> {
 /// `pipe`: the numbers of the DevTools pipe ends Chrome reads and writes.
 fn arguments(profile: &Path, url: &str, pipe: Option<(usize, usize)>) -> Vec<String> {
     let mut args = profile_arguments(profile);
-    args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into()]);
+    args.extend(["--autoplay-policy=no-user-gesture-required".into(), "--start-fullscreen".into(), "--disable-smooth-scrolling".into()]);
     args.extend(pipe.into_iter().flat_map(|(reads, writes)| pipe_arguments(reads, writes)));
     args.push(format!("--app={url}"));
     args
@@ -457,6 +457,7 @@ mod tests {
         assert!(args.contains(&"--disable-gpu".to_string()));
         assert_eq!(args.last().unwrap(), "--app=https://www.peacocktv.com/");
         assert!(args.contains(&"--start-fullscreen".to_string()));
+        assert!(args.contains(&"--disable-smooth-scrolling".to_string()), "the car's wheel moves the page at once");
         assert!(args.contains(&"--remote-debugging-pipe".to_string()) && args.contains(&"--remote-debugging-io-pipes=1204,1208".to_string()));
         for unwanted in ["--remote-debugging-port", "--enable-automation", "--kiosk", "--test-type", "--disable-blink-features", "--headless"] {
             assert!(!args.iter().any(|a| a.starts_with(unwanted)), "{unwanted}: Chrome as it is, its window as before");
@@ -467,12 +468,13 @@ mod tests {
         let desk = desk_arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), "https://www.peacocktv.com/");
         assert_eq!(desk[0], args[0], "the same profile, so the car finds the sign-in");
         assert!(desk.contains(&"--disable-gpu".to_string()));
-        assert!(!desk.iter().any(|a| a == "--start-fullscreen" || a.starts_with("--app=")), "a normal window: {desk:?}");
+        assert!(!desk.iter().any(|a| a == "--start-fullscreen" || a == "--disable-smooth-scrolling" || a.starts_with("--app=")), "a normal window: {desk:?}");
         assert_eq!(desk.last().unwrap(), "https://www.peacocktv.com/");
 
         let check = headless_arguments(Path::new(r"C:\Users\x\AppData\Local\Gigaplay\Chrome"), 1204, 1208);
         assert_eq!(check[0], args[0], "the same profile, so it reads the sign-ins");
         assert!(check.iter().any(|a| a == "--headless") && !check.iter().any(|a| a.starts_with("--remote-debugging-port")), "no window, no port");
+        assert!(!check.contains(&"--disable-smooth-scrolling".to_string()));
         assert_eq!(check.last().unwrap(), "--remote-debugging-io-pipes=1204,1208");
 
         let dir = std::env::temp_dir().join(format!("gigaplay-chrome-profile-{}", std::process::id()));
