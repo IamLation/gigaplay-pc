@@ -43,9 +43,9 @@ const LEAVE_WAIT: Duration = Duration::from_millis(2500);
 /// Commands past this many in a second are dropped: a storm of taps can't hold the page.
 const COMMANDS_A_SECOND: u32 = 60;
 /// What the car is told of the page, each checked (`field`).
-const FIELDS: [&str; 21] = [
-    "mode", "video", "film", "title", "sub", "pos", "dur", "live", "buf", "paused", "wait", "ended", "rate", "h", "can", "cc", "focus", "focusn", "back",
-    "laid", "hung",
+const FIELDS: [&str; 22] = [
+    "mode", "video", "film", "title", "sub", "art", "pos", "dur", "live", "buf", "paused", "wait", "ended", "rate", "h", "can", "cc", "focus", "focusn",
+    "back", "laid", "hung",
 ];
 /// What the car may ask beyond the film.
 const HAS: [&str; 4] = ["layout", "nav", "text", "cc"];
@@ -263,6 +263,12 @@ fn field(name: &str, value: &Value) -> Value {
         "video" => json!(["preview", "ready"].into_iter().find(|kind| value == kind).unwrap_or("none")),
         "film" | "h" | "focusn" => json!(value.as_u64().unwrap_or(0).min(1 << 40)),
         "title" | "sub" => json!(words(value, 120)),
+        "art" => json!(
+            value
+                .as_str()
+                .filter(|art| art.starts_with("https://") && art.len() <= 500 && !art.contains(|c: char| c.is_whitespace() || c.is_control() || c == '"'))
+                .unwrap_or_default()
+        ),
         "pos" | "dur" => number(10.0),
         "buf" => number(1.0),
         "rate" => number(100.0),
@@ -1191,6 +1197,17 @@ mod tests {
         assert_eq!(field("cc", &tracks), json!({ "on": "t1", "list": [{ "id": "t0", "label": "English" }, { "id": "t1", "label": "x".repeat(40) }] }));
         assert_eq!(field("cc", &json!({ "on": "t9", "list": [{ "id": "t0", "label": "English" }] }))["on"], Value::Null, "only a track it lists");
         assert_eq!(field("cc", &json!({ "on": null, "list": [] })), Value::Null);
+        let own = json!({ "on": "own", "list": [{ "id": "own", "label": "" }, { "id": "t0", "label": "English" }] });
+        assert_eq!(field("cc", &own), own, "the captions the page draws itself");
+        assert_eq!(field("art", &json!("https://img.example.com/a.jpg")), json!("https://img.example.com/a.jpg"));
+        for not in [
+            json!("http://img.example.com/a.jpg"),
+            json!("data:image/png;base64,AA"),
+            json!("https://a.com/\" onerror"),
+            json!(format!("https://a.com/{}", "a".repeat(500))),
+        ] {
+            assert_eq!(field("art", &not), json!(""), "{not}");
+        }
         assert_eq!(field("cc", &json!("<captions>")), Value::Null);
     }
 
@@ -1708,7 +1725,7 @@ mod tests {
     #[test]
     fn captions_are_shown_by_the_tracks_the_page_lists() {
         let mut state = film(61.0);
-        state["cc"] = json!({ "on": null, "list": [{ "id": "t0", "label": "English" }, { "id": "t1", "label": "Spanish" }] });
+        state["cc"] = json!({ "on": "own", "list": [{ "id": "own", "label": "" }, { "id": "t0", "label": "English" }, { "id": "t1", "label": "Spanish" }] });
         let service = Service::new(state);
         let (live, chrome) = chrome(service.answers());
         let car = bridge(Opened::named("other"), live);
@@ -1717,6 +1734,9 @@ mod tests {
         car.say(json!({ "do": "cc", "id": "t1" }));
         settle();
         assert_eq!(car.now("cc")["on"], json!("t1"));
+        car.say(json!({ "do": "cc", "id": "own" }));
+        settle();
+        assert_eq!(car.now("cc")["on"], json!("own"), "the page's own again");
         car.say(json!({ "do": "cc", "id": "<script>" }));
         car.say(json!({ "do": "cc", "id": null }));
         settle();
@@ -1724,8 +1744,8 @@ mod tests {
         chrome.close();
         let told = car.told.join().unwrap();
         let shown: Vec<Value> = chrome.ran(false).into_iter().filter(|(verb, _)| verb == "cc").map(|(_, id)| id).collect();
-        assert_eq!(shown, [json!("t1"), Value::Null], "never a track it didn't list");
-        assert_eq!(told.last().unwrap(), "app=other page=on watched=0 filled=0 rungs=cc.video.2");
+        assert_eq!(shown, [json!("t1"), json!("own"), Value::Null], "never a track it didn't list");
+        assert_eq!(told.last().unwrap(), "app=other page=on watched=0 filled=0 rungs=cc.video.3");
     }
 
     #[test]
@@ -1808,7 +1828,7 @@ setInterval(() => { paint.fillStyle = "rgb(" + ((Date.now() / 10) & 255) + ",90,
 const film = document.createElement("video");
 film.style.cssText = "width:100%;height:100%";
 let at = "";
-const words = () => navigator.mediaSession.metadata = new MediaMetadata({ title: "Test Film", artist: innerWidth + "x" + innerHeight + at });
+const words = () => navigator.mediaSession.metadata = new MediaMetadata({ title: "Test Film", artist: innerWidth + "x" + innerHeight + at, artwork: [{ src: "https://www.example.com/small.jpg", sizes: "96x54" }, { src: "https://www.example.com/large.jpg", sizes: "640x360" }] });
 addEventListener("resize", () => navigator.mediaSession.metadata && words());
 addEventListener("pointerdown", (e) => { at = " at " + Math.round(e.clientX) + "," + Math.round(e.clientY); words(); });
 q.addEventListener("keydown", (e) => {
@@ -1953,9 +1973,13 @@ window.netflix = { appContext: { state: { playerApp: { getAPI: () => ({ videoPla
             say(json!({ "do": "play" }));
             assert_eq!(car.now("paused"), false, "{app}");
             if app == "other" {
-                assert_eq!(car.now("cc"), json!({ "on": null, "list": [{ "id": "t0", "label": "English" }] }));
-                say(json!({ "do": "cc", "id": "t0" }));
-                assert_eq!(car.now("cc")["on"], "t0", "{app}");
+                assert_eq!(car.now("art"), "https://www.example.com/large.jpg", "Media Session's largest picture");
+                let own = json!([{ "id": "own", "label": "" }, { "id": "t0", "label": "English" }]);
+                assert_eq!(car.now("cc"), json!({ "on": "own", "list": own }), "the captions the page draws itself, shown");
+                for (id, on) in [(json!("t0"), json!("t0")), (json!("own"), json!("own")), (Value::Null, Value::Null)] {
+                    say(json!({ "do": "cc", "id": id }));
+                    assert_eq!(car.now("cc")["on"], on, "{app}: one at a time");
+                }
             }
             say(json!({ "do": "back" }));
             std::thread::sleep(Duration::from_secs(1));
@@ -2000,7 +2024,7 @@ window.netflix = { appContext: { state: { playerApp: { getAPI: () => ({ videoPla
             println!("{}", told.join("\n"));
             assert!(closed);
             let back = if app == "netflix" { "netflix" } else { "history" };
-            let cc = if app == "other" { "cc.video.1," } else { "" };
+            let cc = if app == "other" { "cc.video.3," } else { "" };
             assert_eq!(
                 told.last().unwrap(),
                 &format!(

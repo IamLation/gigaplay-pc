@@ -2,15 +2,15 @@
 // can't see: it shares the page's elements, not its scripts' objects. Called with a verb and its
 // argument, both ours; what it keeps between calls lives on its own global and goes with the page.
 //   state          the film (the largest video playing with sound: a muted, small or short one is
-//                  a preview), its position and length, its state, height, title and caption
-//                  tracks; how many videos the page has; the kind of text field that has the focus
-//                  and how many times one took it
+//                  a preview), its position and length, its state, height, title, picture and
+//                  captions; how many videos the page has; the kind of text field that has the
+//                  focus and how many times one took it
 //   stage(on)      the film over everything, edge to edge, the page hidden around it; its captions
 //                  kept (adapted from TesFlix, lib/netflix.js STAGE_ON, by its author's permission)
 //   lift(px)       the captions held above our controls, px at the window's foot (0: back down)
 //   play, pause, seek(s), skip(by)   on the film itself (null: no film)
-//   cc(id)         that caption track shown, or none (null); the others hidden, never disabled, so
-//                  a player reading them goes on
+//   cc(id)         those captions shown, the service's own ('own') or a text track, or none (null);
+//                  the others hidden, never disabled, so a player reading them goes on
 //   leave(how)     'history': back, if the address changed as the film started; 'netflix' and
 //                  'browse': Netflix's way out; 'close': the middle of its player's back or close key
 (verb, arg) => {
@@ -154,6 +154,10 @@
     for (const el of document.querySelectorAll(MARKS.map((m) => `[${m}]`).join(', '))) for (const m of MARKS) el.removeAttribute(m);
   };
   const keepCaptions = () => {
+    if (g.ccOff) {
+      for (const el of document.querySelectorAll('[data-gp-cc], [data-gp-ccup]')) for (const m of ['data-gp-cc', 'data-gp-ccup']) el.removeAttribute(m);
+      return;
+    }
     for (const el of document.querySelectorAll(CAPTIONS)) {
       if (el.hasAttribute('data-gp-cc') || el.closest('[data-gp-cc]')) continue;
       el.setAttribute('data-gp-cc', getComputedStyle(el).position === 'static' ? 'static' : '');
@@ -237,18 +241,35 @@
 
   const tracks = (v) =>
     [...v.textTracks].flatMap((t, i) => (/^(subtitles|captions)$/.test(t.kind) && (t.label || t.language) ? [['t' + i, t]] : []));
-  const captions = (v) => {
+  // The captions the service draws itself, in its own box, are a track of their own ('own'),
+  // there once its box has shown words for this film; shown unless the car turned them off, which
+  // hides the box while the film is ours. Never two at once: while its own show, none of the
+  // video's text tracks does.
+  const captions = (v, r) => {
+    if ([...document.querySelectorAll(CAPTIONS)].some((el) => clip(el.textContent))) r.own = true;
     const list = tracks(v);
-    if (!list.length) return null;
-    const on = list.find(([, t]) => t.mode === 'showing');
-    return { on: on ? on[0] : null, list: list.map(([id, t]) => ({ id, label: clip(t.label || t.language) })) };
+    const own = r.own && !g.ccOff;
+    for (const [, t] of own ? list : []) if (t.mode === 'showing') t.mode = 'hidden';
+    if (!r.own && !list.length) return null;
+    const on = own ? ['own'] : list.find(([, t]) => t.mode === 'showing');
+    const named = list.map(([id, t]) => ({ id, label: clip(t.label || t.language) }));
+    return { on: on ? on[0] : null, list: r.own ? [{ id: 'own', label: '' }, ...named] : named };
   };
   const cc = (v, id) => {
+    g.ccOff = id !== 'own';
     for (const [each, t] of tracks(v)) {
       if (each === id) t.mode = 'showing';
       else if (t.mode === 'showing') t.mode = 'hidden';
     }
+    if (html.hasAttribute('data-gp-stage')) keepCaptions();
     return true;
+  };
+  // Media Session's largest picture, as the page gives it.
+  const artwork = () => {
+    const meta = navigator.mediaSession && navigator.mediaSession.metadata;
+    const size = (a) => Math.max(0, ...String(a.sizes || '').split(/\s+/).map((s) => s.split('x').reduce((w, h) => w * h) || 0));
+    const art = [...((meta && meta.artwork) || [])].filter((a) => /^https:/.test(a.src)).sort((a, b) => size(b) - size(a))[0];
+    return art ? art.src : '';
   };
 
   const state = () => {
@@ -281,7 +302,8 @@
       rate: v.playbackRate,
       h: v.videoHeight,
       can: { seek: !live && !!dur },
-      cc: captions(v),
+      cc: captions(v, r),
+      art: artwork(),
       focus: field.focus,
       focusn: field.focusn,
       _staged: s,
