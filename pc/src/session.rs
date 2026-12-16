@@ -20,7 +20,7 @@ use moonlight_common::{
     stream::{
         AesIv, AesKey, EncryptionFlags, MoonlightStreamSettings, StreamingConfig,
         audio::AudioConfig,
-        control::{ActiveGamepads, ControllerButtons, ControllerCapabilities, ControllerType, MouseButton, MouseButtonAction},
+        control::{ActiveGamepads, ControllerButtons, ControllerCapabilities, ControllerType, MouseButton, MouseButtonAction, TouchEventType},
         proto::{
             MoonlightStreamSetup,
             audio::AudioStreamEvent,
@@ -55,7 +55,8 @@ use crate::{
 //             HEVC Annex B frame]; 2 audio [2][Opus packet]; 4 ping [4][8 bytes], which the car
 //             echoes as 5.
 // car to PC:  3 pad [3][index][buttons u32 LE, bit n = Gamepad button n][left trigger u8]
-//             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 9 mouse.
+//             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 9 mouse;
+//             10 touch.
 // Text (JSON), PC to car: ready, rtt, end {reason}, closing, quality {kbps, seamless?},
 //             switch {kbps} (the next frame is the new stream's keyframe); page (an app's page,
 //             crate::page).
@@ -69,6 +70,7 @@ const MOUSE_TO: u8 = 6;
 const MOUSE_BUTTON: u8 = 7;
 const MOUSE_SCROLL: u8 = 8;
 const MOUSE_HSCROLL: u8 = 9;
+const TOUCH: u8 = 10;
 
 const CAUGHT_UP: Duration = Duration::from_millis(80);
 const KEYFRAME_EVERY: Duration = Duration::from_millis(250);
@@ -1173,7 +1175,8 @@ where
                         // The controller, the mouse and the sound stay on the main stream.
                         Some(&PAD) if data.len() >= 16 => pad(&mut feeds.main.stream, &data, &mut connected, pad_type),
                         Some(&PONG) => latency.pong(&data[1..], Instant::now()),
-                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => mouse(&mut feeds.main.stream, &data),
+                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => pointer(&mut feeds.main.stream, mouse_event(&data)),
+                        Some(&TOUCH) => pointer(&mut feeds.main.stream, touch_event(&data)),
                         _ => {}
                     },
                     Message::Text(text) => match serde_json::from_str::<FromCar>(text.as_str()) {
@@ -1346,10 +1349,10 @@ fn pad(stream: &mut MoonlightStream, data: &[u8], connected: &mut [bool; 4], ty:
     }
 }
 
-fn mouse(stream: &mut MoonlightStream, data: &[u8]) {
-    let Some(event) = mouse_event(data) else { return };
+fn pointer(stream: &mut MoonlightStream, event: Option<ClientInputEvent>) {
+    let Some(event) = event else { return };
     if let Err(err) = stream.send_input(event) {
-        debug!("mouse: {err}");
+        debug!("pointer: {err}");
     }
 }
 
@@ -1376,6 +1379,30 @@ fn mouse_event(data: &[u8]) -> Option<ClientInputEvent> {
         MOUSE_SCROLL if data.len() >= 3 => ClientInputEvent::MouseScrollVertical { scroll_y: i16::from_le_bytes([data[1], data[2]]) },
         MOUSE_HSCROLL if data.len() >= 3 => ClientInputEvent::MouseScrollHorizontal { scroll_x: i16::from_le_bytes([data[1], data[2]]) },
         _ => return None,
+    })
+}
+
+/// [10][0 down, 1 move, 2 up, 3 cancel][finger u8][x u16][y u16]: a finger on the stream's
+/// picture, 0 to 65535 from its left and top.
+fn touch_event(data: &[u8]) -> Option<ClientInputEvent> {
+    let &[TOUCH, kind, finger, x0, x1, y0, y1, ..] = data else { return None };
+    let event_type = match kind {
+        0 => TouchEventType::Down,
+        1 => TouchEventType::Move,
+        2 => TouchEventType::Up,
+        3 => TouchEventType::Cancel,
+        _ => return None,
+    };
+    let at = |low, high| f32::from(u16::from_le_bytes([low, high])) / f32::from(u16::MAX);
+    Some(ClientInputEvent::Touch {
+        event_type,
+        rotation: None,
+        pointer_id: u32::from(finger),
+        x: at(x0, x1),
+        y: at(y0, y1),
+        pressure_or_distance: if matches!(event_type, TouchEventType::Down | TouchEventType::Move) { 1.0 } else { 0.0 },
+        contact_area_minor: 0.0,
+        contact_area_major: 0.0,
     })
 }
 
@@ -1456,6 +1483,25 @@ mod tests {
         assert!(mouse_event(&[MOUSE_HSCROLL, 120]).is_none(), "cut short");
         assert!(mouse_event(&[MOUSE_TO, 100, 0]).is_none(), "cut short");
         assert!(mouse_event(&[PAD, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn the_cars_touch_is_read_by_its_kind() {
+        let finger = |data: &[u8]| match touch_event(data) {
+            Some(ClientInputEvent::Touch { event_type, rotation, pointer_id, x, y, pressure_or_distance, contact_area_minor, contact_area_major }) => {
+                assert_eq!((rotation, contact_area_minor, contact_area_major), (None, 0.0, 0.0), "unknown");
+                Some((event_type, pointer_id, x, y, pressure_or_distance))
+            }
+            _ => None,
+        };
+        assert_eq!(finger(&[TOUCH, 0, 3, 0, 0, 0xff, 0xff]), Some((TouchEventType::Down, 3, 0.0, 1.0, 1.0)), "at the left foot");
+        assert_eq!(finger(&[TOUCH, 1, 3, 0xff, 0xff, 0, 0]), Some((TouchEventType::Move, 3, 1.0, 0.0, 1.0)), "to the right top");
+        let up = finger(&[TOUCH, 2, 3, 0xff, 0x7f, 0, 0]).unwrap();
+        assert_eq!((up.0, (up.2 * 1000.0).round(), up.4), (TouchEventType::Up, 500.0, 0.0), "lifted at the middle");
+        assert_eq!(finger(&[TOUCH, 3, 9, 0, 0, 0, 0]).map(|f| (f.0, f.1, f.4)), Some((TouchEventType::Cancel, 9, 0.0)));
+        assert_eq!(finger(&[TOUCH, 4, 0, 0, 0, 0, 0]), None, "no such event");
+        assert_eq!(finger(&[TOUCH, 0, 0, 0, 0, 0]), None, "cut short");
+        assert_eq!(finger(&[MOUSE_TO, 0, 0, 0, 0, 0, 0, 0, 0]), None);
     }
 
     #[test]
