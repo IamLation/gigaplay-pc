@@ -146,6 +146,31 @@ pub fn window_process(window: HWND) -> u32 {
     pid
 }
 
+/// The largest window process `pid` shows (its full-screen one: the screen): its handle, its size
+/// in pixels and its dots per inch (96 at 100%).
+pub fn largest_window(pid: u32) -> Option<(HWND, u32, u32, u32)> {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{GetWindowRect, IsWindowVisible},
+        },
+    };
+    let mut largest: Option<(HWND, u32, u32)> = None;
+    each_window(|window| {
+        let mut rect: RECT = unsafe { std::mem::zeroed() };
+        if window_process(window) == pid && unsafe { IsWindowVisible(window) } != 0 && unsafe { GetWindowRect(window, &mut rect) } != 0 {
+            let (w, h) = ((rect.right - rect.left).max(0) as u32, (rect.bottom - rect.top).max(0) as u32);
+            if largest.is_none_or(|(_, lw, lh)| u64::from(w) * u64::from(h) > u64::from(lw) * u64::from(lh)) {
+                largest = Some((window, w, h));
+            }
+        }
+        true
+    });
+    let (window, w, h) = largest.filter(|&(_, w, h)| w > 0 && h > 0)?;
+    Some((window, w, h, unsafe { GetDpiForWindow(window) }.max(96)))
+}
+
 pub fn window_class(window: HWND) -> String {
     let mut class = [0u16; 256];
     let n = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) };

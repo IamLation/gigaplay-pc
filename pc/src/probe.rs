@@ -140,8 +140,8 @@ impl Measure {
     }
 }
 
-/// The page's session, its Media domain on and the frames of other sites in it attached.
-pub fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<String> {
+/// The page's target and session, its Media domain on and the frames of other sites in it attached.
+pub fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<(String, String)> {
     let until = Instant::now() + within;
     let page = loop {
         let targets = chrome.call::<Value>(None, "Target.getTargets", json!({}));
@@ -158,7 +158,7 @@ pub fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<String
     let attached: Value = chrome.call(None, "Target.attachToTarget", json!({ "targetId": page, "flatten": true }))?;
     let session = attached["sessionId"].as_str().context("no session")?;
     watch(chrome, session);
-    Ok(session.to_string())
+    Ok((page, session.to_string()))
 }
 
 /// The Media domain's reports, and the frames of other sites inside, each in a session of its own.
@@ -730,9 +730,11 @@ mod tests {
                 _ => (json!({}), vec![]),
             }
         });
-        let (live, calls) = chrome(answers, 6);
+        let (mut live, calls) = chrome(answers, 6);
         let mut told = Vec::new();
-        crate::page::run("peacock", live, &crate::page::Car::none(), Duration::from_millis(10), &mut |line| told.push(line.to_string()));
+        crate::page::run(&crate::page::Opened::named("peacock"), &mut live, &crate::page::Car::none(), Duration::from_millis(10), &mut |line| {
+            told.push(line.to_string())
+        });
         let calls = calls.join().unwrap();
 
         assert_eq!(told.len(), 2, "{told:?}");
@@ -751,6 +753,7 @@ mod tests {
         let read_only = [
             "Target.getTargets",
             "Target.attachToTarget",
+            "Target.setDiscoverTargets",
             "Media.enable",
             "Target.setAutoAttach",
             "Page.getFrameTree",
@@ -778,9 +781,13 @@ mod tests {
         let (_chrome_reads, to_chrome) = std::io::pipe().unwrap();
         drop(chrome_writes);
         let mut told = Vec::new();
-        crate::page::run("netflix", Live::new(from_chrome, to_chrome), &crate::page::Car::none(), Duration::from_millis(10), &mut |line| {
-            told.push(line.to_string())
-        });
+        crate::page::run(
+            &crate::page::Opened::named("netflix"),
+            &mut Live::new(from_chrome, to_chrome),
+            &crate::page::Car::none(),
+            Duration::from_millis(10),
+            &mut |line| told.push(line.to_string()),
+        );
         assert_eq!(told, ["app=netflix pipe=off why=page"]);
     }
 
@@ -858,10 +865,12 @@ film.play();
             args
         })
         .unwrap();
-        let live = Live::new(from_chrome, to_chrome.try_clone().unwrap());
+        let mut live = Live::new(from_chrome, to_chrome.try_clone().unwrap());
         let probing = std::thread::spawn(move || {
             let mut told = Vec::new();
-            crate::page::run("other", live, &crate::page::Car::none(), Duration::from_millis(1200), &mut |line| told.push(line.to_string()));
+            crate::page::run(&crate::page::Opened::named("other"), &mut live, &crate::page::Car::none(), Duration::from_millis(1200), &mut |line| {
+                told.push(line.to_string())
+            });
             told
         });
         std::thread::sleep(Duration::from_secs(20));

@@ -47,7 +47,10 @@ pub fn open(args: &[String]) -> Result<()> {
     end_check();
     quit(&profile);
     let (mut child, bridge) = match spawn_piped(&chrome, |reads, writes| arguments(&profile, url, Some((reads, writes)))) {
-        Ok((child, from_chrome, to_chrome)) => (child, Some(page::start(url, from_chrome, to_chrome))),
+        Ok((child, from_chrome, to_chrome)) => {
+            let pid = child.id();
+            (child, Some(page::start(url, pid, from_chrome, to_chrome)))
+        }
         Err(err) => {
             probe::unpiped(url, &err);
             (Command::new(&chrome).args(arguments(&profile, url, None)).spawn().with_context(|| format!("start {}", chrome.display()))?, None)
