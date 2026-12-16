@@ -7,8 +7,9 @@
   const reply = (m, ms = 30) => setTimeout(() => window.gigaplay.receive(m), ms);
   const names = ['Netflix', 'YouTube TV', 'Hulu', 'Disney+', 'HBO Max', 'Prime Video', 'Peacock', 'Paramount+', 'Crunchyroll', 'Apple TV', 'Twitch', 'Spotify'];
   const ids = ['netflix', 'youtubetv', 'hulu', 'disneyplus', 'hbomax', 'primevideo', 'peacock', 'paramountplus', 'crunchyroll', 'appletv', 'twitch', 'spotify'];
-  const signedIn = { netflix: 'in', youtubetv: 'in', disneyplus: 'in', spotify: 'in' };
-  const mixed = { netflix: 'in', youtubetv: 'out', hulu: 'checking', disneyplus: 'unknown', hbomax: 'in' };
+  const hidden = { netflix: 'hidden', disneyplus: 'hidden', hbomax: 'hidden', paramountplus: 'hidden' };
+  const signedIn = Object.assign({}, hidden, { youtubetv: 'in', spotify: 'in' });
+  const mixed = Object.assign({}, hidden, { youtubetv: 'out', hulu: 'checking', primevideo: 'unknown', peacock: 'in' });
   const services = Object.fromEntries(
     ids.map((id) => [id, scene === 'checking' ? 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
   );

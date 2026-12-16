@@ -263,8 +263,8 @@ function appTile(app) {
   else if (known === 'in' && armed) key = button('Yes, sign out', 'danger', () => signOut(id), { small: true, k: 'key-' + id, label: `Sign out of ${app.name} on this PC` });
   else if (known === 'in') key = button('Sign out', 'red', () => arm('out:' + id), { small: true, k: 'key-' + id, disabled: !chrome, label: `Sign out of ${app.name}` });
   else if (known !== 'checking') {
-    const label = known === 'unknown' ? `Open ${app.name} in Chrome` : `Sign in to ${app.name}`;
-    key = button(known === 'unknown' ? 'Open' : 'Sign in', 'graphite', () => signIn(id), { small: true, k: 'key-' + id, disabled: !chrome, waiting: doing === 'waiting', label });
+    const label = known === 'out' ? `Sign in to ${app.name}` : `Open ${app.name} in Chrome`;
+    key = button(known === 'out' ? 'Sign in' : 'Open', 'graphite', () => signIn(id), { small: true, k: 'key-' + id, disabled: !chrome, waiting: doing === 'waiting', label });
   }
 
   if (doing && doing.error) line = h('span', { class: 'meta error' }, doing.error);
@@ -272,7 +272,7 @@ function appTile(app) {
   else if (known === 'checking') line = h('span', { class: 'meta' }, 'Checking…');
   else if (known === 'in') line = h('span', { class: 'meta signed' }, icon('check'), 'Signed in');
   else if (known === 'out') line = h('span', { class: 'meta' }, 'Not signed in');
-  else line = h('span', { class: 'meta' }, 'Couldn’t check');
+  else if (known === 'unknown') line = h('span', { class: 'meta' }, 'Couldn’t check');
 
   return h(
     'div',

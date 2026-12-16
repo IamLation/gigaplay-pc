@@ -18,8 +18,9 @@ use serde_json::{Value, json};
 use crate::devtools::Devtools;
 
 /// One of the car's apps (`bridge::CATALOG`): the domains its sign-in lives on, and the cookies
-/// there that only a signed-in browser has. With none known, its state is unknown: Netflix gives
-/// its ID cookies to visitors too, and Disney+ keeps its sign-in in the page's storage.
+/// there that only a signed-in browser has. With none known, its sign-in can't be told from
+/// outside (`State::Hidden`): Netflix gives its ID cookies to visitors too, and Disney+ keeps its
+/// sign-in in the page's storage.
 pub struct Service {
     pub id: &'static str,
     pub domains: &'static [&'static str],
@@ -50,7 +51,10 @@ pub enum State {
     In,
     Out,
     Checking,
+    /// No check has answered.
     Unknown,
+    /// Its sign-in can't be told from outside: nothing to check.
+    Hidden,
 }
 
 /// What is read of a cookie: never its value. `expires`: seconds since 1970, null for one that
@@ -86,7 +90,7 @@ fn theirs<'a>(service: &'a Service, cookies: &'a [Cookie]) -> impl Iterator<Item
 /// `now`: seconds since 1970, as cookies' expiry.
 pub fn state(service: &Service, cookies: &[Cookie], now: f64) -> State {
     if service.markers.is_empty() {
-        return State::Unknown;
+        return State::Hidden;
     }
     let signed_in = theirs(service, cookies).any(|cookie| {
         service.markers.contains(&cookie.name.as_str())
@@ -175,8 +179,13 @@ fn message(known: &Known) -> Value {
     let services: Vec<Value> = SERVICES
         .iter()
         .map(|service| {
-            let last = known.states.iter().find(|(id, _)| *id == service.id).map_or(waiting, |(_, state)| *state);
-            let state = if known.leaving.contains(&service.id) { State::Checking } else { last };
+            let state = if known.leaving.contains(&service.id) {
+                State::Checking
+            } else if service.markers.is_empty() {
+                State::Hidden
+            } else {
+                known.states.iter().find(|(id, _)| *id == service.id).map_or(waiting, |(_, state)| *state)
+            };
             json!({ "id": service.id, "state": state })
         })
         .collect();
@@ -289,7 +298,8 @@ mod tests {
             serde_json::from_str(r#"{"cookies":[{"name":"sp_dc","value":"v","domain":".spotify.com","path":"/","expires":null,"size":6}]}"#).unwrap();
         assert_eq!(state(spotify, &never.cookies, NOW), State::In, "an expiry past what JSON holds");
         let netflix = &SERVICES[0];
-        assert_eq!(state(netflix, &[cookie("NetflixId", ".netflix.com", NOW + 3600.0)], NOW), State::Unknown, "visitors have its ID cookies too");
+        assert_eq!(state(netflix, &[cookie("NetflixId", ".netflix.com", NOW + 3600.0)], NOW), State::Hidden, "visitors have its ID cookies too");
+        assert_eq!(state(netflix, &[], NOW), State::Hidden);
     }
 
     #[test]
@@ -353,9 +363,14 @@ mod tests {
         assert_eq!(said["services"][1], json!({ "id": "youtubetv", "state": "checking" }), "not known yet, being checked");
         assert_eq!(said["services"][6], json!({ "id": "peacock", "state": "out" }));
         assert_eq!(said["services"][11], json!({ "id": "spotify", "state": "checking" }), "being signed out");
+        let hidden = |said: &Value| -> Vec<String> {
+            said["services"].as_array().unwrap().iter().filter(|s| s["state"] == "hidden").map(|s| s["id"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(hidden(&said), ["netflix", "disneyplus", "hbomax", "paramountplus"], "nothing to check, so never checking");
         let idle = Known { working: false, leaving: Vec::new(), ..known };
-        assert_eq!(message(&idle)["services"][1]["state"], "unknown");
+        assert_eq!(message(&idle)["services"][1]["state"], "unknown", "no check has answered");
         assert_eq!(message(&idle)["services"][10]["state"], "in", "a failed check leaves the last known");
+        assert_eq!(hidden(&message(&idle)), hidden(&said), "a failed check isn't theirs");
     }
 
     #[test]
@@ -364,6 +379,6 @@ mod tests {
         let text = report(&found, NOW);
         assert!(text.contains("spotify: in\n  sp_dc, sp_t\n"), "{text}");
         assert!(text.contains("peacock: out\n  no cookies"), "{text}");
-        assert!(text.contains("netflix: unknown\n  no cookies"), "{text}");
+        assert!(text.contains("netflix: hidden\n  no cookies"), "{text}");
     }
 }
