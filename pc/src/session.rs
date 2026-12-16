@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     path::PathBuf,
     pin::{Pin, pin},
     sync::{
@@ -71,6 +71,8 @@ const MOUSE_BUTTON: u8 = 7;
 const MOUSE_SCROLL: u8 = 8;
 const MOUSE_HSCROLL: u8 = 9;
 const TOUCH: u8 = 10;
+/// Fingers still down after this long without a touch from the car are lifted: a lift was lost.
+const TOUCH_QUIET: Duration = Duration::from_secs(1);
 
 const CAUGHT_UP: Duration = Duration::from_millis(80);
 const KEYFRAME_EVERY: Duration = Duration::from_millis(250);
@@ -989,11 +991,15 @@ where
     let mut close_game = false;
     let mut no_picture = false;
     let mut osk_check: Option<Instant> = None;
+    let mut fingers = Fingers::default();
 
     macro_rules! stop_all {
         () => {{
             stopped = true;
             stopped_at.get_or_insert_with(Instant::now);
+            for up in fingers.lift() {
+                pointer(&mut feeds.main.stream, Some(up));
+            }
             feeds.disconnect_all();
         }};
     }
@@ -1010,6 +1016,9 @@ where
     loop {
         let now = Instant::now();
         latency.expire(now);
+        for up in fingers.quiet(now) {
+            pointer(&mut feeds.main.stream, Some(up));
+        }
 
         if feeds.retiring.as_mut().is_some_and(|(r, since)| !r.stream.is_alive() || now.duration_since(*since) >= RETIRE_FOR) {
             feeds.retiring = None;
@@ -1176,7 +1185,7 @@ where
                         Some(&PAD) if data.len() >= 16 => pad(&mut feeds.main.stream, &data, &mut connected, pad_type),
                         Some(&PONG) => latency.pong(&data[1..], Instant::now()),
                         Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => pointer(&mut feeds.main.stream, mouse_event(&data)),
-                        Some(&TOUCH) => pointer(&mut feeds.main.stream, touch_event(&data)),
+                        Some(&TOUCH) => pointer(&mut feeds.main.stream, fingers.touch(touch_event(&data), Instant::now())),
                         _ => {}
                     },
                     Message::Text(text) => match serde_json::from_str::<FromCar>(text.as_str()) {
@@ -1394,16 +1403,54 @@ fn touch_event(data: &[u8]) -> Option<ClientInputEvent> {
         _ => return None,
     };
     let at = |low, high| f32::from(u16::from_le_bytes([low, high])) / f32::from(u16::MAX);
-    Some(ClientInputEvent::Touch {
+    Some(touch(event_type, u32::from(finger), at(x0, x1), at(y0, y1)))
+}
+
+fn touch(event_type: TouchEventType, pointer_id: u32, x: f32, y: f32) -> ClientInputEvent {
+    ClientInputEvent::Touch {
         event_type,
         rotation: None,
-        pointer_id: u32::from(finger),
-        x: at(x0, x1),
-        y: at(y0, y1),
+        pointer_id,
+        x,
+        y,
         pressure_or_distance: if matches!(event_type, TouchEventType::Down | TouchEventType::Move) { 1.0 } else { 0.0 },
         contact_area_minor: 0.0,
         contact_area_major: 0.0,
-    })
+    }
+}
+
+/// The car's fingers down on the PC's screen, each where it is. Sunshine takes a move for a finger
+/// it doesn't have as a new finger and keeps it down, so only a finger that is down moves or lifts,
+/// a second down moves it, and all are lifted when the car's touch goes quiet and when the stream
+/// ends.
+#[derive(Default)]
+struct Fingers {
+    down: BTreeMap<u32, (f32, f32)>,
+    heard: Option<Instant>,
+}
+
+impl Fingers {
+    fn touch(&mut self, event: Option<ClientInputEvent>, now: Instant) -> Option<ClientInputEvent> {
+        let Some(ClientInputEvent::Touch { event_type, pointer_id, x, y, .. }) = event else { return None };
+        self.heard = Some(now);
+        let down = self.down.contains_key(&pointer_id);
+        match event_type {
+            TouchEventType::Move if !down => None,
+            TouchEventType::Down | TouchEventType::Move => {
+                self.down.insert(pointer_id, (x, y));
+                if down { Some(touch(TouchEventType::Move, pointer_id, x, y)) } else { event }
+            }
+            _ => self.down.remove(&pointer_id).and(event),
+        }
+    }
+
+    fn lift(&mut self) -> Vec<ClientInputEvent> {
+        std::mem::take(&mut self.down).into_iter().map(|(finger, (x, y))| touch(TouchEventType::Up, finger, x, y)).collect()
+    }
+
+    fn quiet(&mut self, now: Instant) -> Vec<ClientInputEvent> {
+        if self.heard.is_some_and(|at| now.duration_since(at) >= TOUCH_QUIET) { self.lift() } else { Vec::new() }
+    }
 }
 
 fn packet(kind: u8, data: &[u8]) -> Vec<u8> {
@@ -1502,6 +1549,51 @@ mod tests {
         assert_eq!(finger(&[TOUCH, 4, 0, 0, 0, 0, 0]), None, "no such event");
         assert_eq!(finger(&[TOUCH, 0, 0, 0, 0, 0]), None, "cut short");
         assert_eq!(finger(&[MOUSE_TO, 0, 0, 0, 0, 0, 0, 0, 0]), None);
+    }
+
+    fn touched(event: Option<ClientInputEvent>) -> Option<(TouchEventType, u32, f32, f32)> {
+        match event? {
+            ClientInputEvent::Touch { event_type, pointer_id, x, y, .. } => Some((event_type, pointer_id, x, y)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_finger_moves_and_lifts_only_while_it_is_down() {
+        let mut fingers = Fingers::default();
+        let now = Instant::now();
+        let mut car = |kind: u8, finger: u8| touched(fingers.touch(touch_event(&[TOUCH, kind, finger, 0, 0, 0, 0]), now)).map(|t| (t.0, t.1));
+        assert_eq!(car(1, 0), None, "a stream starts with no finger down, and a move isn't a new finger");
+        assert_eq!(car(2, 0), None);
+        assert_eq!(car(0, 0), Some((TouchEventType::Down, 0)));
+        assert_eq!(car(0, 0), Some((TouchEventType::Move, 0)), "down again");
+        assert_eq!(car(1, 0), Some((TouchEventType::Move, 0)));
+        assert_eq!(car(2, 0), Some((TouchEventType::Up, 0)));
+        assert_eq!(car(2, 0), None, "already up");
+        assert_eq!(car(1, 0), None, "a move after its lift");
+        assert_eq!(car(0, 5), Some((TouchEventType::Down, 5)));
+        assert_eq!(car(3, 5), Some((TouchEventType::Cancel, 5)));
+        assert_eq!(car(1, 5), None);
+    }
+
+    #[test]
+    fn fingers_left_down_are_lifted_when_the_car_goes_quiet_and_when_the_stream_ends() {
+        let mut fingers = Fingers::default();
+        let at = Instant::now();
+        let ms = |ms: u64| at + Duration::from_millis(ms);
+        assert!(fingers.quiet(ms(60_000)).is_empty(), "none down");
+        fingers.touch(touch_event(&[TOUCH, 0, 1, 0xff, 0xff, 0, 0]), at);
+        fingers.touch(touch_event(&[TOUCH, 0, 2, 0, 0, 0xff, 0xff]), ms(500));
+        assert!(fingers.quiet(ms(1400)).is_empty(), "heard 0.9 s ago");
+        let lifted: Vec<_> = fingers.quiet(ms(1500)).into_iter().map(|up| touched(Some(up)).unwrap()).collect();
+        assert_eq!(lifted, [(TouchEventType::Up, 1, 1.0, 0.0), (TouchEventType::Up, 2, 0.0, 1.0)], "a lift was lost: each where it was");
+        assert!(fingers.quiet(ms(3000)).is_empty());
+        assert_eq!(touched(fingers.touch(touch_event(&[TOUCH, 1, 1, 0, 0, 0, 0]), ms(3000))), None, "its late move isn't a new finger");
+
+        fingers.touch(touch_event(&[TOUCH, 0, 3, 0, 0, 0, 0]), ms(3000));
+        let ended: Vec<_> = fingers.lift().into_iter().map(|up| touched(Some(up)).unwrap()).collect();
+        assert_eq!(ended, [(TouchEventType::Up, 3, 0.0, 0.0)], "the stream ends");
+        assert!(fingers.lift().is_empty());
     }
 
     #[test]
