@@ -2,7 +2,8 @@
 // can't see: it shares the page's elements, not its scripts' objects. Called with a verb and its
 // argument, both ours; what it keeps between calls lives on its own global and goes with the page.
 //   state          the film (the largest video playing with sound: a muted, small or short one is
-//                  a preview), its position and length, its state, height and title
+//                  a preview), its position and length, its state, height and title; and how many
+//                  videos the page has
 //   stage(on)      the film over everything, edge to edge, the page hidden around it; its captions
 //                  kept (adapted from TesFlix, lib/netflix.js STAGE_ON, by its author's permission)
 //   lift(px)       the captions held above our controls, px at the window's foot (0: back down)
@@ -29,7 +30,7 @@
   };
   const loud = (v) => !v.muted && v.volume > 0;
 
-  const film = () => {
+  const videos = () => {
     const roots = [];
     const enter = (root, depth) => {
       roots.push(root);
@@ -45,12 +46,14 @@
       }
     };
     enter(document, 0);
-    const shown = roots
-      .flatMap((root) => [...root.querySelectorAll('video')])
-      .filter((v) => {
-        const b = v.getBoundingClientRect();
-        return v.checkVisibility() && v.videoWidth > 0 && b.width >= 200 && b.height >= 100 && !v.matches(PREVIEW);
-      });
+    return roots.flatMap((root) => [...root.querySelectorAll('video')]);
+  };
+
+  const film = (all = videos()) => {
+    const shown = all.filter((v) => {
+      const b = v.getBoundingClientRect();
+      return v.checkVisibility() && v.videoWidth > 0 && b.width >= 200 && b.height >= 100 && !v.matches(PREVIEW);
+    });
     shown.sort((a, b) => loud(b) - loud(a) || area(b) - area(a));
     return shown[0] || null;
   };
@@ -201,8 +204,9 @@
 
   const state = () => {
     if (location.href !== g.addr) [g.addr, g.at] = [location.href, g.addr ? Date.now() : 0];
-    const v = film();
-    if (!v) return { video: 'none', film: 0, _staged: 0 };
+    const all = videos();
+    const v = film(all);
+    if (!v) return { video: 'none', film: 0, _staged: 0, _videos: all.length };
     const r = record(v);
     const { base, dur, live } = length(v, r);
     const t = v.currentTime - base;
@@ -228,6 +232,7 @@
       h: v.videoHeight,
       can: { seek: !live && !!dur },
       _staged: s,
+      _videos: all.length,
     };
   };
 

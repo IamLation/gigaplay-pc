@@ -24,9 +24,11 @@ use crate::{devtools::Live, probe};
 
 const PAGE: &str = include_str!("page.js");
 const SITE: &str = include_str!("site.js");
-/// The page is looked at this often while the film is ours, and while the car shows the page.
+/// The page is looked at this often while the film is ours, and while the car shows the page: most
+/// often while it has a video, so a film that starts there is the car's at once.
 const WATCHING: Duration = Duration::from_millis(500);
 const BROWSING: Duration = Duration::from_millis(1500);
+const BROWSING_VIDEO: Duration = Duration::from_millis(250);
 const TICK: Duration = Duration::from_millis(50);
 /// A way out of the film is given this long to take before the next is tried.
 const LEAVE_WAIT: Duration = Duration::from_millis(2500);
@@ -495,7 +497,17 @@ impl<'a> Page<'a> {
         if let Some(changes) = self.changes(&state, Instant::now()) {
             (self.to_car)(changes);
         }
-        self.due = Instant::now() + if self.watching || self.leaving.is_some() { WATCHING } else { BROWSING };
+        self.due = Instant::now() + self.again(&state);
+    }
+
+    fn again(&self, state: &Value) -> Duration {
+        if self.watching || self.leaving.is_some() {
+            WATCHING
+        } else if state["_videos"].as_u64().is_some_and(|n| n > 0) {
+            BROWSING_VIDEO
+        } else {
+            BROWSING
+        }
     }
 
     fn tell(&mut self, changes: Value) {
@@ -678,7 +690,27 @@ mod tests {
 
     fn film(t: f64) -> Value {
         json!({ "video": "ready", "film": 3, "title": "A Film", "sub": "S1 · E2", "pos": t, "dur": 2700.0, "live": false, "buf": 400.0,
-            "paused": false, "wait": false, "ended": false, "rate": 1, "h": 720, "can": { "seek": true }, "mode": "browse", "hung": false })
+            "paused": false, "wait": false, "ended": false, "rate": 1, "h": 720, "can": { "seek": true }, "mode": "browse", "hung": false, "_videos": 1 })
+    }
+
+    /// A page with a video element, but no film yet (its film still loading, or none at all).
+    fn no_film(videos: u64) -> Value {
+        json!({ "video": "none", "film": 0, "_staged": 0, "_videos": videos })
+    }
+
+    #[test]
+    fn a_page_with_a_video_is_looked_at_most_often() {
+        let to_car = |_: Value| {};
+        let mut page = Page::new("other", "S1".into(), &to_car);
+        assert_eq!(page.again(&no_film(0)), BROWSING);
+        assert_eq!(page.again(&json!(null)), BROWSING, "no answer");
+        assert_eq!(page.again(&no_film(2)), BROWSING_VIDEO, "a film may start");
+        assert_eq!(page.again(&film(61.0)), BROWSING_VIDEO, "a film the car may take");
+        page.watching = true;
+        assert_eq!(page.again(&no_film(2)), WATCHING, "the film is ours");
+        page.watching = false;
+        page.leaving = Some(Leaving { way: &ANY_WAY, next: 0, film: None, since: None });
+        assert_eq!(page.again(&no_film(0)), WATCHING, "leaving it");
     }
 
     #[test]
@@ -929,6 +961,24 @@ mod tests {
         let told: Vec<&Value> = heard.iter().filter(|m| m.get("hung").is_some()).collect();
         assert_eq!(told.len(), 2, "{heard:?}");
         assert_eq!((&told[0]["hung"], &told[1]["hung"], told[1]["title"].as_str()), (&json!(true), &json!(false), Some("A Film")));
+    }
+
+    #[test]
+    fn a_film_that_starts_is_told_on_the_first_look() {
+        let state = Arc::new(Mutex::new(no_film(1)));
+        let (live, chrome) = chrome(page_with(state.clone(), Value::Null, ""));
+        let car = bridge("other", live);
+        car.say.send(json!({ "t": "page", "do": "hello" })).unwrap();
+        settle();
+        *state.lock().unwrap() = film(61.0);
+        let started = Instant::now();
+        let told = (0..60).find_map(|_| {
+            std::thread::sleep(Duration::from_millis(25));
+            car.heard.lock().unwrap().iter().any(|m| m["video"] == "ready").then(|| started.elapsed())
+        });
+        chrome.close();
+        car.told.join().unwrap();
+        assert!(told.is_some_and(|after| after < Duration::from_millis(700)), "{told:?}");
     }
 
     #[test]
