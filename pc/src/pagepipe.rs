@@ -33,8 +33,9 @@ pub const LINE: usize = 8 * 1024;
 struct Car {
     id: u64,
     out: UnboundedSender<Message>,
-    /// Its `hello`, for a page that connects after it came.
+    /// Its `hello` and `layout`, for a page that connects after they came.
     hello: Option<String>,
+    layout: Option<String>,
 }
 
 static CAR: Mutex<Option<Car>> = Mutex::new(None);
@@ -58,7 +59,7 @@ impl Drop for CarOn {
 pub fn car_on(out: &UnboundedSender<Message>) -> CarOn {
     let id = IDS.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut car) = CAR.lock() {
-        *car = Some(Car { id, out: out.clone(), hello: None });
+        *car = Some(Car { id, out: out.clone(), hello: None, layout: None });
     }
     CarOn(id)
 }
@@ -66,11 +67,14 @@ pub fn car_on(out: &UnboundedSender<Message>) -> CarOn {
 /// A car's message of type `page`, on to the page as one line.
 pub fn from_car(text: &str) {
     let Some((message, line)) = page_line(text) else { return };
-    if message["do"] == "hello"
-        && let Ok(mut car) = CAR.lock()
+    if let Ok(mut car) = CAR.lock()
         && let Some(car) = car.as_mut()
     {
-        car.hello = Some(line.clone());
+        match message["do"].as_str() {
+            Some("hello") => car.hello = Some(line.clone()),
+            Some("layout") => car.layout = Some(line.clone()),
+            _ => {}
+        }
     }
     to_page(line);
 }
@@ -152,8 +156,12 @@ pub async fn serve(mut stop: watch::Receiver<bool>) {
 async fn page(pipe: NamedPipeServer) {
     let id = IDS.fetch_add(1, Ordering::SeqCst);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    if let Some(hello) = CAR.lock().ok().and_then(|car| car.as_ref().and_then(|car| car.hello.clone())) {
-        let _ = tx.send(hello);
+    if let Ok(car) = CAR.lock()
+        && let Some(car) = car.as_ref()
+    {
+        for line in [&car.hello, &car.layout].into_iter().flatten() {
+            let _ = tx.send(line.clone());
+        }
     }
     if let Ok(mut page) = PAGE.lock() {
         *page = Some((id, tx));
@@ -215,8 +223,9 @@ mod tests {
         let (out, mut car) = mpsc::unbounded_channel();
         let on = car_on(&out);
         from_car(r#"{"t":"page","v":1,"do":"hello"}"#);
-        let hello = CAR.lock().unwrap().as_ref().unwrap().hello.clone().unwrap();
-        assert_eq!(read(&hello)["do"], "hello", "kept for a page that comes later");
+        from_car(r#"{"t":"page","v":1,"do":"layout","w":773,"h":521,"fw":773,"fh":580}"#);
+        let (hello, layout) = CAR.lock().unwrap().as_ref().map(|car| (car.hello.clone().unwrap(), car.layout.clone().unwrap())).unwrap();
+        assert_eq!((read(&hello)["do"].as_str(), read(&layout)["w"].as_u64()), (Some("hello"), Some(773)), "kept for a page that comes later");
 
         let (tx, mut page) = mpsc::unbounded_channel();
         *PAGE.lock().unwrap() = Some((0, tx));
