@@ -55,7 +55,7 @@ use crate::{
 //             HEVC Annex B frame]; 2 audio [2][Opus packet]; 4 ping [4][8 bytes], which the car
 //             echoes as 5.
 // car to PC:  3 pad [3][index][buttons u32 LE, bit n = Gamepad button n][left trigger u8]
-//             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 mouse.
+//             [right trigger u8][lx ly rx ry: i16 LE, Gamepad API signs]; 5 pong; 6 7 8 9 mouse.
 // Text (JSON), PC to car: ready, rtt, end {reason}, closing, quality {kbps, seamless?},
 //             switch {kbps} (the next frame is the new stream's keyframe); page (an app's page,
 //             crate::page).
@@ -68,6 +68,7 @@ const PONG: u8 = 5;
 const MOUSE_TO: u8 = 6;
 const MOUSE_BUTTON: u8 = 7;
 const MOUSE_SCROLL: u8 = 8;
+const MOUSE_HSCROLL: u8 = 9;
 
 const CAUGHT_UP: Duration = Duration::from_millis(80);
 const KEYFRAME_EVERY: Duration = Duration::from_millis(250);
@@ -1172,7 +1173,7 @@ where
                         // The controller, the mouse and the sound stay on the main stream.
                         Some(&PAD) if data.len() >= 16 => pad(&mut feeds.main.stream, &data, &mut connected, pad_type),
                         Some(&PONG) => latency.pong(&data[1..], Instant::now()),
-                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) => mouse(&mut feeds.main.stream, &data),
+                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => mouse(&mut feeds.main.stream, &data),
                         _ => {}
                     },
                     Message::Text(text) => match serde_json::from_str::<FromCar>(text.as_str()) {
@@ -1345,11 +1346,19 @@ fn pad(stream: &mut MoonlightStream, data: &[u8], connected: &mut [bool; 4], ty:
     }
 }
 
-/// [6][x u16][y u16][width u16][height u16]: the pointer to a spot, in stream pixels;
-/// [7][button: 1 left, 2 middle, 3 right][1 down, 0 up]; [8][scroll i16, 120 a notch up].
 fn mouse(stream: &mut MoonlightStream, data: &[u8]) {
+    let Some(event) = mouse_event(data) else { return };
+    if let Err(err) = stream.send_input(event) {
+        debug!("mouse: {err}");
+    }
+}
+
+/// [6][x u16][y u16][width u16][height u16]: the pointer to a spot, in stream pixels;
+/// [7][button: 1 left, 2 middle, 3 right][1 down, 0 up]; [8][scroll i16, 120 a notch up];
+/// [9][scroll i16, 120 a notch right].
+fn mouse_event(data: &[u8]) -> Option<ClientInputEvent> {
     let u16_at = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
-    let event = match data[0] {
+    Some(match data[0] {
         MOUSE_TO if data.len() >= 9 => ClientInputEvent::MouseMoveAbsolute {
             x: u16_at(1).min(i16::MAX as u16) as i16,
             y: u16_at(3).min(i16::MAX as u16) as i16,
@@ -1365,11 +1374,9 @@ fn mouse(stream: &mut MoonlightStream, data: &[u8]) {
             },
         },
         MOUSE_SCROLL if data.len() >= 3 => ClientInputEvent::MouseScrollVertical { scroll_y: i16::from_le_bytes([data[1], data[2]]) },
-        _ => return,
-    };
-    if let Err(err) = stream.send_input(event) {
-        debug!("mouse: {err}");
-    }
+        MOUSE_HSCROLL if data.len() >= 3 => ClientInputEvent::MouseScrollHorizontal { scroll_x: i16::from_le_bytes([data[1], data[2]]) },
+        _ => return None,
+    })
 }
 
 fn packet(kind: u8, data: &[u8]) -> Vec<u8> {
@@ -1431,6 +1438,24 @@ mod tests {
         let page = serde_json::from_str::<FromCar>(r#"{"t":"page","v":1,"do":"seek","to":61.5,"quit":true}"#);
         assert!(matches!(page, Ok(FromCar::Page)));
         assert!(matches!(serde_json::from_str::<FromCar>(r#"{"t":"later","x":1}"#), Ok(FromCar::Other)));
+    }
+
+    #[test]
+    fn the_cars_mouse_is_read_by_its_kind() {
+        assert!(matches!(
+            mouse_event(&[MOUSE_TO, 100, 0, 50, 0, 0x80, 0x07, 0x38, 0x04]),
+            Some(ClientInputEvent::MouseMoveAbsolute { x: 100, y: 50, reference_width: 1920, reference_height: 1080 })
+        ));
+        assert!(matches!(
+            mouse_event(&[MOUSE_BUTTON, 3, 1]),
+            Some(ClientInputEvent::MouseButton { action: MouseButtonAction::Press, button: MouseButton::Right })
+        ));
+        assert!(matches!(mouse_event(&[MOUSE_SCROLL, 0x88, 0xff]), Some(ClientInputEvent::MouseScrollVertical { scroll_y: -120 })));
+        assert!(matches!(mouse_event(&[MOUSE_HSCROLL, 120, 0]), Some(ClientInputEvent::MouseScrollHorizontal { scroll_x: 120 })), "right");
+        assert!(matches!(mouse_event(&[MOUSE_HSCROLL, 0x88, 0xff]), Some(ClientInputEvent::MouseScrollHorizontal { scroll_x: -120 })), "left");
+        assert!(mouse_event(&[MOUSE_HSCROLL, 120]).is_none(), "cut short");
+        assert!(mouse_event(&[MOUSE_TO, 100, 0]).is_none(), "cut short");
+        assert!(mouse_event(&[PAD, 0, 0]).is_none());
     }
 
     #[test]
