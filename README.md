@@ -1,6 +1,6 @@
 # Gigaplay for PC
 
-Streams games from your PC to [Gigaplay](https://gigaplay.app) in your Tesla, using [Sunshine](https://github.com/LizardByte/Sunshine).
+Streams games and apps from your PC to [Gigaplay](https://gigaplay.app) in your Tesla, using [Sunshine](https://github.com/LizardByte/Sunshine).
 
 Download it at [gigaplay.app/pc](https://gigaplay.app/pc).
 
