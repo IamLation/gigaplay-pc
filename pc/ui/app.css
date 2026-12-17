@@ -667,11 +667,14 @@ nav {
     background-color 160ms;
 }
 .switch:hover:not(:disabled) {
-  background: #34353d;
+  background: var(--s4);
 }
 .switch[aria-checked='true'] {
   background: var(--accent);
   box-shadow: none;
+}
+.switch[aria-checked='true']:hover:not(:disabled) {
+  background: var(--accent-2);
 }
 .switch[aria-checked='true']::after {
   transform: translateX(18px);
