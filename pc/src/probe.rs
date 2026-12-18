@@ -52,13 +52,16 @@ pub fn tell(found: &str) {
 /// other site.
 pub fn app_of(url: &str) -> &'static str {
     let asked = host(url);
+    let on = |site: &str| {
+        let site = host(site);
+        asked == site || site.strip_prefix("www.").is_some_and(|domain| asked == domain || asked.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
+    };
     crate::bridge::CATALOG
         .iter()
-        .find(|(.., site)| {
-            let site = host(site);
-            asked == site || site.strip_prefix("www.").is_some_and(|domain| asked == domain || asked.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
-        })
-        .map_or("other", |(id, ..)| *id)
+        .find(|(.., site)| on(site))
+        .map(|(id, ..)| *id)
+        .or_else(|| crate::bridge::MOVED.iter().find(|(_, site)| on(site)).map(|(id, _)| *id))
+        .unwrap_or("other")
 }
 
 fn host(url: &str) -> String {
@@ -514,6 +517,8 @@ mod tests {
             ("https://www.netflix.com/browse", "netflix"),
             ("https://netflix.com/watch/1", "netflix"),
             ("https://WWW.PEACOCKTV.COM:443/", "peacock"),
+            ("https://www.primevideo.com/", "primevideo"),
+            ("https://www.primevideo.com/detail/0ABC/ref=atv_hm", "primevideo"),
             ("https://www.amazon.com/gp/video/storefront", "primevideo"),
             ("https://tv.youtube.com/", "youtubetv"),
             ("https://play.hbomax.com/", "hbomax"),

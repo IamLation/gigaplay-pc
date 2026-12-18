@@ -22,7 +22,12 @@ const state = {
   logs: null,
   flow: null,
   menu: false,
+  pin: null,
+  pinEdit: null,
+  pinError: null,
 };
+
+let pinDraft = '';
 
 const send = (message) => window.ipc && window.ipc.postMessage(JSON.stringify(message));
 
@@ -76,7 +81,7 @@ const PAGES = [
 const USES = {
   apps: ['hello', 'services', 'signing', 'arming'],
   games: ['games'],
-  cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming'],
+  cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming', 'pin', 'pinEdit', 'pinError'],
   settings: ['hello', 'status', 'settings', 'checked', 'installing', 'logs'],
 };
 
@@ -410,6 +415,75 @@ function cars() {
       codeBlock(code, askCode),
       h('p', { class: 'meta' }, 'It works for an hour. Your car stays linked after that.'),
     ),
+    pinSection(),
+  );
+}
+
+function editPin(on) {
+  state.pinEdit = on ? 'editing' : null;
+  state.pinError = null;
+  pinDraft = '';
+  render();
+}
+
+function savePin() {
+  if (!/^\d{4,8}$/.test(pinDraft)) {
+    state.pinError = 'A PIN is 4 to 8 digits.';
+    render();
+    return;
+  }
+  state.pinEdit = 'waiting';
+  state.pinError = null;
+  send({ do: 'pin', pin: pinDraft });
+  render();
+}
+
+function pinForm() {
+  const field = h('input', {
+    class: 'pin-field',
+    type: 'password',
+    inputmode: 'numeric',
+    autocomplete: 'new-password',
+    maxlength: '8',
+    placeholder: '4 to 8 digits',
+    'aria-label': 'New PIN',
+    'data-k': 'pin-field',
+    disabled: state.pinEdit === 'waiting',
+    oninput: (e) => {
+      e.target.value = e.target.value.replace(/\D/g, '').slice(0, 8);
+      pinDraft = e.target.value;
+    },
+    onkeydown: (e) => e.key === 'Enter' && savePin(),
+  });
+  field.value = pinDraft;
+  setTimeout(() => document.activeElement !== field && !field.disabled && field.focus(), 0);
+  return h(
+    'div',
+    { class: 'pin-form' },
+    field,
+    button('Save', 'white', savePin, { small: true, waiting: state.pinEdit === 'waiting' }),
+    button('Cancel', 'ghost', () => editPin(false), { small: true }),
+  );
+}
+
+function pinSection() {
+  const len = state.pin;
+  const keys = len
+    ? [
+        button('Change PIN', 'graphite', () => editPin(true), { small: true }),
+        button('Remove', 'ghost', () => {
+          state.pinEdit = 'waiting';
+          send({ do: 'no_pin' });
+          render();
+        }, { small: true, waiting: state.pinEdit === 'waiting' }),
+      ]
+    : [button('Set a PIN', 'graphite', () => editPin(true), { small: true, disabled: len == null })];
+  return section(
+    'PIN',
+    null,
+    h('p', { class: 'sub' }, len ? `Your car asks for this ${len}-digit PIN before it plays, again every 12 hours.` : 'Ask for a PIN in your car before it can play anything on this PC.'),
+    state.pinEdit === 'editing' || (state.pinEdit === 'waiting' && pinDraft) ? pinForm() : h('div', { class: 'pin-keys' }, ...keys),
+    state.pinError && h('p', { class: 'note error', role: 'status' }, state.pinError),
   );
 }
 
@@ -819,6 +893,7 @@ window.gigaplay = {
         break;
       case 'status':
         state.status = m;
+        if (m.pin != null && !state.pinEdit) state.pin = m.pin;
         if (m.playing && !state.games) askGames();
         break;
       case 'services':
@@ -842,6 +917,14 @@ window.gigaplay = {
           state.copied = false;
           render();
         }, 2000);
+        break;
+      case 'pin':
+        state.pinEdit = null;
+        state.pinError = m.error || null;
+        if (m.ok) {
+          state.pin = m.pin;
+          pinDraft = '';
+        }
         break;
       case 'unlinked':
         state.unlinked = m;

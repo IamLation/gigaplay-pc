@@ -315,13 +315,17 @@ fn site_of(app: &Value) -> Option<&str> {
 }
 
 /// Puts a site the car asked for among Sunshine's apps (once: the same address again is the same
-/// app) and answers the name the car starts it by.
+/// app, and so is a catalog app of the same name that moved) and answers the name the car starts it by.
 pub async fn add_site(state: &State, name: &str, url: &str) -> Result<String> {
     if state.sunshine_user.is_none() {
         anyhow::bail!("Sunshine here wasn't set up by Gigaplay");
     }
     let apps = sunshine_apps(state).await.context("read Sunshine's apps")?;
-    if let Some(i) = apps.iter().position(|a| site_of(a) == Some(url)) {
+    let moved = |a: &Value| {
+        let app = crate::probe::app_of(url);
+        app != "other" && a.get("name").and_then(Value::as_str) == Some(name) && site_of(a).is_some_and(|was| crate::probe::app_of(was) == app)
+    };
+    if let Some(i) = apps.iter().position(|a| site_of(a) == Some(url)).or_else(|| apps.iter().position(moved)) {
         let named = apps[i].get("name").and_then(Value::as_str).unwrap_or(name).to_string();
         // (one an earlier version added, without today's steps: brought up to date, its name kept)
         let now = site_app(&named, url);

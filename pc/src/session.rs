@@ -113,6 +113,8 @@ pub struct StartParams {
     pub app: Option<String>,
     #[serde(default)]
     pub hevc: bool,
+    #[serde(default)]
+    pub car: Option<String>,
 }
 
 /// Bitrates (kbps) the stream drops to when the car can't keep up; it goes back to the car's
@@ -235,6 +237,7 @@ const IDLE_QUIT: Duration = Duration::from_secs(10 * 60);
 
 pub const ENDED_ON_PC: &str = "The stream was ended on your PC.";
 pub const TURNED_OFF: &str = "Gigaplay is turned off on your PC. Open Gigaplay on the PC and turn it on.";
+pub const LOCKED: &str = "Enter your PC's PIN to play.";
 
 struct Current {
     id: String,
@@ -339,16 +342,27 @@ async fn data_socket(state: &State, session: &str) -> Result<(SplitSink<DataSock
 
 async fn refuse(session: &str, state: &State, why: &str) -> Result<()> {
     let (mut tx, _rx) = data_socket(state, session).await?;
-    tx.send(Message::text(json!({ "t": "end", "reason": why }).to_string())).await?;
+    let mut end = json!({ "t": "end", "reason": why });
+    if why == LOCKED {
+        end["pin"] = json!(true);
+    }
+    tx.send(Message::text(end.to_string())).await?;
     tx.close().await?;
     Ok(())
 }
 
 pub fn start(params: StartParams, state: State) {
-    if off() {
-        info!(session = %params.s, "Gigaplay is turned off on this PC: telling the car");
+    let refused = if off() {
+        Some(TURNED_OFF)
+    } else if !crate::pin::open(params.car.as_deref()) {
+        Some(LOCKED)
+    } else {
+        None
+    };
+    if let Some(why) = refused {
+        info!(session = %params.s, why, "telling the car it can't play");
         tokio::spawn(async move {
-            if let Err(err) = refuse(&params.s, &state, TURNED_OFF).await {
+            if let Err(err) = refuse(&params.s, &state, why).await {
                 warn!(session = %params.s, "couldn't tell the car: {err:#}");
             }
         });

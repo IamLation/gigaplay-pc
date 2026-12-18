@@ -345,6 +345,14 @@ fn answer(work: impl FnOnce() -> Value + Send + 'static) {
     std::thread::spawn(move || window::send(work()));
 }
 
+fn pinned(status: Result<local::Status>) -> Value {
+    match status {
+        Ok(status) if status.error.is_none() => json!({ "kind": "pin", "ok": true, "pin": status.pin }),
+        Ok(status) => json!({ "kind": "pin", "error": status.error }),
+        Err(err) => json!({ "kind": "pin", "error": format!("{err:#}") }),
+    }
+}
+
 fn copy(text: String) {
     let copied = win::copy_text(&text);
     window::send(json!({ "kind": "copied", "ok": copied.is_ok() }));
@@ -397,6 +405,8 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
             }
             bridge::cars(local::ask(Ask::Cars))
         }),
+        FromPage::Pin { pin } => answer(move || pinned(local::set_pin(&pin))),
+        FromPage::NoPin => answer(|| pinned(local::ask(Ask::NoPin))),
         FromPage::Games => answer(|| match local::ask(Ask::Games) {
             Ok(status) if bridge::too_old(&status) => {
                 json!({ "kind": "games", "error": "Gigaplay’s service is still the earlier version. Try again in a minute, or restart the PC." })

@@ -101,7 +101,16 @@ fn hello(state: &State, device_id: &str, device_key: &str, awake: bool) -> Value
         "paired": state.pairing.is_some(),
         "pad_driver": crate::driver::service(),
         "awake": awake,
+        "pin": crate::pin::length(),
     })
+}
+
+pub fn pin_message() -> Value {
+    json!({ "t": "pin", "pin": crate::pin::length() })
+}
+
+fn locked(t: &str, r: &Option<String>) -> Value {
+    json!({ "t": t, "r": r, "error": crate::session::LOCKED, "locked": true })
 }
 
 pub fn online() -> bool {
@@ -156,6 +165,8 @@ enum FromServer {
     Games {
         #[serde(default)]
         r: Option<String>,
+        #[serde(default)]
+        car: Option<String>,
     },
     #[serde(rename = "app")]
     App {
@@ -165,6 +176,17 @@ enum FromServer {
         name: String,
         #[serde(default)]
         url: String,
+        #[serde(default)]
+        car: Option<String>,
+    },
+    #[serde(rename = "unlock")]
+    Unlock {
+        #[serde(default)]
+        r: Option<String>,
+        #[serde(default)]
+        car: String,
+        #[serde(default)]
+        pin: String,
     },
     #[serde(other)]
     Other,
@@ -349,7 +371,22 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
                 let _ = out.send(Message::text(report.to_string()));
             });
         }
-        FromServer::Games { r } => {
+        FromServer::Games { r, car } if !crate::pin::open(car.as_deref()) => {
+            let _ = out.send(Message::text(locked("games", &r).to_string()));
+        }
+        FromServer::App { r, car, .. } if !crate::pin::open(car.as_deref()) => {
+            let _ = out.send(Message::text(locked("app", &r).to_string()));
+        }
+        FromServer::Unlock { r, car, pin } => {
+            let reply = match crate::pin::try_pin(&car, &pin) {
+                crate::pin::Tried::Open => json!({ "t": "unlock", "r": r, "ok": true }),
+                crate::pin::Tried::Wrong(left) => json!({ "t": "unlock", "r": r, "ok": false, "left": left }),
+                crate::pin::Tried::Wait(wait) => json!({ "t": "unlock", "r": r, "ok": false, "wait": wait }),
+            };
+            info!(ok = reply["ok"].as_bool(), "a car entered the PIN");
+            let _ = out.send(Message::text(reply.to_string()));
+        }
+        FromServer::Games { r, .. } => {
             let (state, out) = (state.clone(), out.clone());
             tokio::spawn(async move {
                 // Sunshine off until the car needs it takes about 20 s to start: the list last given
@@ -375,7 +412,7 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
                 }
             });
         }
-        FromServer::App { r, name, url } => {
+        FromServer::App { r, name, url, .. } => {
             let (state, out) = (state.clone(), out.clone());
             tokio::spawn(async move {
                 // The car starts it next: Sunshine stays a while.

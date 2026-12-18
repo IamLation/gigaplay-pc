@@ -45,6 +45,9 @@ pub enum Ask {
     /// What `open-app` found on a site (`crate::probe`), for this service's log: the person's
     /// own programs can't write it.
     Measured,
+    /// The PIN a car enters before it can play here, and taking it off.
+    Pin,
+    NoPin,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +57,8 @@ struct Request {
     car: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     found: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin: Option<String>,
 }
 
 /// A car linked to this PC, as the media server lists it: `label` and `linked` are null for a
@@ -121,6 +126,9 @@ pub struct Status {
     /// "Install updates automatically" (a service from before it always did).
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// How many digits the PIN has, 0 without one.
+    #[serde(default)]
+    pub pin: usize,
     /// How many cars Unlink all cars unlinked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked: Option<u64>,
@@ -159,6 +167,7 @@ fn status() -> Status {
         on_demand: crate::demand::controlled(),
         own_sid: winsvc::runs_with_own_sid(),
         auto_update: crate::update::automatic(),
+        pin: crate::pin::length(),
         unlinked: None,
         playing: session::playing(),
         update: crate::update::pending(),
@@ -208,8 +217,8 @@ pub fn plain(found: &str) -> bool {
 }
 
 async fn answer(line: &str) -> Status {
-    let (ask, car, found) = match serde_json::from_str::<Request>(line) {
-        Ok(request) => (request.ask, request.car, request.found),
+    let (ask, car, found, pin) = match serde_json::from_str::<Request>(line) {
+        Ok(request) => (request.ask, request.car, request.found, request.pin),
         Err(err) => return Status { error: Some(format!("unreadable question: {err}")), ..status() },
     };
     match ask {
@@ -253,6 +262,14 @@ async fn answer(line: &str) -> Status {
             };
         }
         Ask::AwakeOn | Ask::AwakeOff => crate::awake::set(ask == Ask::AwakeOn),
+        Ask::Pin | Ask::NoPin => {
+            let kept = if ask == Ask::Pin { crate::pin::set(pin.as_deref().unwrap_or_default()) } else { crate::pin::clear() };
+            if let Err(err) = kept {
+                return Status { error: Some(format!("{err:#}")), ..status() };
+            }
+            info!(on = ask == Ask::Pin, "the PIN changed on this PC");
+            agent::tell_server(&agent::pin_message());
+        }
         Ask::End | Ask::Off | Ask::On => {
             info!(?ask, "asked from this PC's Gigaplay window");
             if ask != Ask::End {
@@ -351,15 +368,19 @@ async fn reply(pipe: NamedPipeServer) -> Result<()> {
 /// Blocks for as long as the service takes, so never on the window's own thread. An error
 /// means the service isn't running.
 pub fn ask(ask: Ask) -> Result<Status> {
-    send(Request { ask, car: None, found: None })
+    send(Request { ask, car: None, found: None, pin: None })
 }
 
 pub fn unlink(car: &str) -> Result<Status> {
-    send(Request { ask: Ask::Unlink, car: Some(car.to_string()), found: None })
+    send(Request { ask: Ask::Unlink, car: Some(car.to_string()), found: None, pin: None })
+}
+
+pub fn set_pin(pin: &str) -> Result<Status> {
+    send(Request { ask: Ask::Pin, car: None, found: None, pin: Some(pin.to_string()) })
 }
 
 pub fn measured(found: &str) -> Result<()> {
-    match send(Request { ask: Ask::Measured, car: None, found: Some(found.to_string()) })?.error {
+    match send(Request { ask: Ask::Measured, car: None, found: Some(found.to_string()), pin: None })?.error {
         Some(err) => bail!(err),
         None => Ok(()),
     }
@@ -441,10 +462,13 @@ mod tests {
 
     #[test]
     fn questions_and_answers_are_one_line_each() {
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None, found: None }).unwrap(), r#"{"ask":"end"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None, found: None }).unwrap(), r#"{"ask":"awake_on"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None, found: None }).unwrap(), r#"{"ask":"awake_off"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()), found: None }).unwrap(), r#"{"ask":"unlink","car":"0d52"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"end"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"awake_on"}"#);
+        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"awake_off"}"#);
+        assert_eq!(
+            serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()), found: None, pin: None }).unwrap(),
+            r#"{"ask":"unlink","car":"0d52"}"#
+        );
         let cars = Status {
             cars: Some(vec![Car { id: "a1".into(), label: None, linked: None, used: Some("2026-12-14T00:00:00.000Z".into()) }]),
             ..Default::default()
@@ -479,9 +503,9 @@ mod tests {
         }
         let longest = format!("app={}", "a".repeat(956));
         assert!(plain(&longest) && !plain(&format!("{longest}a")));
-        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(longest) }).unwrap();
+        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(longest), pin: None }).unwrap();
         assert!(request.len() < 1024, "within the 1024 bytes the service reads of a question");
-        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(found.into()) }).unwrap();
+        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(found.into()), pin: None }).unwrap();
         assert_eq!(request, format!(r#"{{"ask":"measured","found":"{found}"}}"#));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert!(runtime.block_on(answer(&request)).error.is_none());

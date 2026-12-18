@@ -22,6 +22,7 @@ mod loader;
 mod local;
 mod page;
 mod pagepipe;
+mod pin;
 mod pinned;
 mod probe;
 mod session;

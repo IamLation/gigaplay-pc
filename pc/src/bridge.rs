@@ -13,7 +13,7 @@ pub const CATALOG: [(&str, &str, &str); 12] = [
     ("hulu", "Hulu", "https://www.hulu.com/"),
     ("disneyplus", "Disney+", "https://www.disneyplus.com/"),
     ("hbomax", "HBO Max", "https://play.hbomax.com/"),
-    ("primevideo", "Prime Video", "https://www.amazon.com/gp/video/storefront"),
+    ("primevideo", "Prime Video", "https://www.primevideo.com/"),
     ("peacock", "Peacock", "https://www.peacocktv.com/"),
     ("paramountplus", "Paramount+", "https://www.paramountplus.com/"),
     ("crunchyroll", "Crunchyroll", "https://www.crunchyroll.com/"),
@@ -21,6 +21,9 @@ pub const CATALOG: [(&str, &str, &str); 12] = [
     ("twitch", "Twitch", "https://www.twitch.tv/"),
     ("spotify", "Spotify", "https://open.spotify.com/"),
 ];
+
+/// Where a catalog app used to open, still known as that app.
+pub const MOVED: [(&str, &str); 1] = [("primevideo", "https://www.amazon.com/gp/video/storefront")];
 
 pub fn site(id: &str) -> Option<&'static str> {
     CATALOG.iter().find(|(each, ..)| *each == id).map(|(.., url)| *url)
@@ -79,6 +82,8 @@ pub enum FromPage {
     UnlinkAll,
     Cars,
     Unlink { id: String },
+    Pin { pin: String },
+    NoPin,
     Games,
     Services,
     SignIn { app: String },
@@ -147,6 +152,7 @@ pub fn status(seen: &Seen) -> Value {
         "rows": view.rows.iter().map(|row| json!({ "name": row.name, "value": row.value, "tone": tone(row.tone) })).collect::<Vec<_>>(),
         "awake": answer.filter(|s| s.set_up).map(|s| s.awake),
         "auto_update": answer.map(|s| s.auto_update),
+        "pin": answer.map(|s| s.pin),
         "online": answer.is_some_and(|s| s.online),
         "stream": stream,
         "playing": answer.and_then(|s| s.playing.clone()),
@@ -224,6 +230,8 @@ mod tests {
         assert_eq!(parse(r#"{"do":"sign_out","app":"peacock"}"#), Some(FromPage::SignOut { app: "peacock".into() }));
         assert_eq!(parse(r#"{"do":"cars"}"#), Some(FromPage::Cars));
         assert_eq!(parse(r#"{"do":"unlink","id":"0d52521379b0eeea"}"#), Some(FromPage::Unlink { id: "0d52521379b0eeea".into() }));
+        assert_eq!(parse(r#"{"do":"pin","pin":"2468"}"#), Some(FromPage::Pin { pin: "2468".into() }));
+        assert_eq!(parse(r#"{"do":"no_pin"}"#), Some(FromPage::NoPin));
         for bad in [
             r#"{"do":"ask","ask":"code"}"#,
             r#"{"do":"ask","ask":"unlink_all"}"#,
