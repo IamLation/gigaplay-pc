@@ -69,7 +69,6 @@ struct EpicArt {
     by_title: HashMap<String, (String, bool)>,
 }
 
-/// A game's own picture wins over its add-ons'.
 fn keep_best(map: &mut HashMap<String, (String, bool)>, key: String, url: &str, addon: bool) {
     match map.get(&key) {
         Some((_, false)) => {}
@@ -91,7 +90,6 @@ fn parse_catcache(bytes: &[u8]) -> EpicArt {
         let images = item.get("keyImages").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         let Some(url) = pick(images, EPIC_KINDS, "type", "url").map(sized) else { continue };
         art.by_id.insert((ns.to_string(), id.to_string()), url.clone());
-        // Every entry has a mainGameItem, its own too: an add-on's names another.
         let addon = item.pointer("/mainGameItem/id").and_then(Value::as_str).is_some_and(|main| main != id);
         for release in item.get("releaseInfo").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
             if let Some(app) = release.get("appId").and_then(Value::as_str) {
@@ -179,7 +177,7 @@ impl SteamInfo {
         self.kind.is_some()
     }
 
-    /// Steam's store types: 0 game, 1 demo, 2 mod, 12 playtest; None when it doesn't know it.
+    /// Steam's store types: 0 game, 1 demo, 2 mod, 12 playtest.
     pub fn playable(&self) -> bool {
         matches!(self.kind, None | Some(0 | 1 | 2 | 12))
     }
@@ -291,7 +289,6 @@ pub async fn steam_search(title: &str) -> Option<(u32, String)> {
 pub async fn steam(ids: &[u32]) -> HashMap<u32, SteamInfo> {
     let missing: Vec<u32> = ids.iter().copied().filter(|id| STEAM.get(id).is_none()).collect();
     for chunk in missing.chunks(100) {
-        // The store didn't answer: a guess for now, asked again in a while.
         for (id, info) in fetch_steam(chunk).await.unwrap_or_else(|| chunk.iter().map(|&id| (id, steam_guess(id))).collect()) {
             STEAM.put(id, info);
         }

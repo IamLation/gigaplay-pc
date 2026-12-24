@@ -880,11 +880,12 @@ button.well:disabled {
 .pin-keys,
 .pin-form {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
 .pin-field {
-  width: 168px;
+  width: 152px;
   height: 28px;
   padding: 0 12px;
   border: 0;

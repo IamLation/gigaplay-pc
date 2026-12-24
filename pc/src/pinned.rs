@@ -8,7 +8,6 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 
-/// An HTTPS client that trusts exactly one certificate, whatever name it carries.
 pub fn client(certificate: Vec<u8>) -> Result<reqwest::Client> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = rustls::ClientConfig::builder_with_provider(provider.clone())

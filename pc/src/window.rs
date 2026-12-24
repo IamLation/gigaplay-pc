@@ -38,7 +38,6 @@ use crate::{bridge::FromPage, frame, win};
 const CLASS: &str = "GigaplayApp";
 pub const ORIGIN: &str = "https://gigaplay.localhost/";
 const WAKE: u32 = WM_APP + 20;
-/// wParam 1: on the link code.
 const SHOW: u32 = WM_APP + 21;
 
 pub const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -55,7 +54,6 @@ macro_rules! assets {
     };
 }
 
-/// `demo.js` stays out: it stands in for this program in screenshots.
 static ASSETS: &[Asset] = assets! {
     "index.html" => "text/html; charset=utf-8",
     "app.css" => "text/css; charset=utf-8",
@@ -299,7 +297,6 @@ fn to_front(window: HWND) {
     }
 }
 
-/// Runs until the window closes; an error means nothing was shown.
 pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_show: impl Fn(bool) + 'static) -> Result<()> {
     let runtime = crate::loader::find().context("Microsoft Edge WebView2 Runtime isn't installed")?;
     tracing::info!(version = %runtime.version_text(), "opening the window");
@@ -375,8 +372,6 @@ pub fn run(shape: Shape, path: &str, on_page: impl Fn(FromPage) + 'static, on_sh
     Ok(())
 }
 
-/// Wake-ups arrive here from any message loop, the move and size loops Windows runs while the
-/// title bar is held included.
 fn deliver() {
     PAGE.with_borrow(|page| {
         let Some(webview) = page else { return };

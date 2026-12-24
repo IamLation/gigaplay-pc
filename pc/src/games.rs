@@ -12,10 +12,8 @@ use tracing::{info, warn};
 use crate::{art, egstore, state::State, steam, sunshine, win, xbox};
 
 const EPIC_URI: &str = "com.epicgames.launcher://apps/";
-/// The list last given to a car, in the data folder: answered at once while Sunshine starts.
 const KEPT: &str = "games.json";
 
-/// Keeps the list just given to a car, for the next car that asks while Sunshine is off.
 pub fn keep(list: &[Game]) {
     if !list.is_empty()
         && let Err(err) = crate::state::write_json(KEPT, &list)
@@ -24,7 +22,6 @@ pub fn keep(list: &[Game]) {
     }
 }
 
-/// The list last given to a car, if there is one.
 pub fn kept() -> Option<Vec<Value>> {
     kept_in(&crate::state::data_dir())
 }
@@ -37,10 +34,8 @@ fn kept_in(dir: &Path) -> Option<Vec<Value>> {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct Game {
-    /// Sunshine's app name, which the car sends back to start it.
     pub name: String,
     pub label: String,
-    /// What the car shows it as: steam (Big Picture), steam-game, epic, xbox, desktop or other.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub art: Option<String>,
@@ -179,9 +174,6 @@ pub fn counts() -> Value {
     json!({ "steam": steam::games().len(), "epic": epic_games(false).len(), "xbox": xbox::games().len() })
 }
 
-/// Installed Epic games, not add-ons, engines or tools: from the classic launcher's records, from
-/// LauncherInstalled.dat (both launchers) and from `.egstore` in game folders. `titled`: read the
-/// titles the records lack from each game's program.
 fn epic_games(titled: bool) -> Vec<EpicGame> {
     let title = |folder: &str, app: &str| if titled { egstore::title(Path::new(folder), app) } else { app.to_string() };
     let mut games: Vec<(String, EpicGame)> = Vec::new();
@@ -280,7 +272,6 @@ fn xbox_launch_of(app: &Value) -> Option<String> {
     first.starts_with(XBOX_LAUNCH).then(|| first.to_string())
 }
 
-/// Started as the Start menu starts it, and "running" until End, which closes the game.
 fn xbox_app(game: &xbox::XboxGame, name: &str) -> Value {
     json!({
         "name": name,
@@ -293,41 +284,35 @@ fn xbox_app(game: &xbox::XboxGame, name: &str) -> Value {
     })
 }
 
-/// A site the car opens (chrome.rs): Chrome of its own on that address, running while the car
-/// watches; End closes it (Sunshine ends the command, and Chrome ends with it).
 fn site_app(name: &str, url: &str) -> Value {
     json!({
         "name": name,
         "cmd": format!("{} open-app \"{url}\"", this_program()),
         "auto-detach": true,
         "wait-all": true,
-        // (closed gently first, so it saves its sign-ins: chrome.rs)
         "prep-cmd": [{ "do": "", "undo": format!("{} close-app", this_program()) }],
         "index": -1,
     })
 }
 
-/// The address of a site this program added, from its app.
 fn site_of(app: &Value) -> Option<&str> {
     let cmd = app.get("cmd")?.as_str()?;
     let (exe, url) = cmd.rsplit_once(" open-app ")?;
     exe.to_lowercase().contains("gigaplay-pc.exe").then(|| url.trim().trim_matches('"'))
 }
 
-/// Puts a site the car asked for among Sunshine's apps (once: the same address again is the same
-/// app, and so is a catalog app of the same name that moved) and answers the name the car starts it by.
 pub async fn add_site(state: &State, name: &str, url: &str) -> Result<String> {
     if state.sunshine_user.is_none() {
         anyhow::bail!("Sunshine here wasn't set up by Gigaplay");
     }
+    let _one = APPS.lock().await;
     let apps = sunshine_apps(state).await.context("read Sunshine's apps")?;
     let moved = |a: &Value| {
-        let app = crate::probe::app_of(url);
-        app != "other" && a.get("name").and_then(Value::as_str) == Some(name) && site_of(a).is_some_and(|was| crate::probe::app_of(was) == app)
+        let app = crate::bridge::app_of(url);
+        app != "other" && a.get("name").and_then(Value::as_str) == Some(name) && site_of(a).is_some_and(|was| crate::bridge::app_of(was) == app)
     };
     if let Some(i) = apps.iter().position(|a| site_of(a) == Some(url)).or_else(|| apps.iter().position(moved)) {
         let named = apps[i].get("name").and_then(Value::as_str).unwrap_or(name).to_string();
-        // (one an earlier version added, without today's steps: brought up to date, its name kept)
         let now = site_app(&named, url);
         if apps[i].get("cmd") != now.get("cmd") || apps[i].get("prep-cmd") != now.get("prep-cmd") {
             let mut app = apps[i].clone();
@@ -356,8 +341,7 @@ fn steam_launch_of(app: &Value) -> Option<u32> {
     id.trim().parse().ok()
 }
 
-/// "Running" until End, which closes the game and then Big Picture: Sunshine undoes the steps
-/// last to first.
+/// Sunshine undoes these steps last to first.
 fn steam_app(game: &steam::SteamGame, name: &str) -> Value {
     let mut prep = vec![json!({ "do": "", "undo": "steam://close/bigpicture" })];
     if let Value::Array(close) = close_command(&game.folder.display().to_string()) {
@@ -412,8 +396,6 @@ pub fn note_started(app: &str) {
     }
 }
 
-/// Steam (Big Picture and its games, through Steam Input) and Fortnite read a PlayStation
-/// controller; every other game gets an Xbox one, which all Windows games read.
 pub fn reads_playstation(app: &str) -> bool {
     let app = app.trim();
     app == "Steam Big Picture"
@@ -432,8 +414,6 @@ fn close_command(folder: &str) -> Value {
     json!([{ "do": "", "undo": format!("{} close-games \"{folder}\"", this_program()), "elevated": true }])
 }
 
-/// Started through the Epic launcher (sign-in and anti-cheat as usual); End closes the game,
-/// which isn't Sunshine's own process.
 fn sunshine_app(game: &EpicGame, name: &str) -> Value {
     json!({
         "name": name,
@@ -474,11 +454,13 @@ impl Found {
     }
 }
 
+/// Sunshine re-sorts its apps on every save, and changes or removes one by its place in the list.
+static APPS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn sunshine_apps(state: &State) -> Result<Vec<Value>> {
     Ok(sunshine::api_get(state, "/api/apps").await?.get("apps").and_then(Value::as_array).cloned().unwrap_or_default())
 }
 
-/// Sunshine re-sorts its list on every save, so it's read again.
 async fn save(state: &State, app: &Value) -> Result<Vec<Value>> {
     let name = app.get("name").and_then(Value::as_str).unwrap_or_default();
     sunshine::api_post(state, "/api/apps", app).await.with_context(|| format!("save {name}"))?;
@@ -486,8 +468,6 @@ async fn save(state: &State, app: &Value) -> Result<Vec<Value>> {
     sunshine_apps(state).await
 }
 
-/// Sunshine's apps in line with the games on this PC. Only apps we added are touched, and only
-/// in a Sunshine we set up.
 async fn keep_in_line(state: &State, found: &Found) -> Result<Vec<Value>> {
     if state.sunshine_user.is_none() {
         return Ok(Vec::new());
@@ -527,8 +507,15 @@ async fn keep_in_line(state: &State, found: &Found) -> Result<Vec<Value>> {
     Ok(apps)
 }
 
+async fn tidied(state: &State) -> (Found, Result<Vec<Value>>) {
+    let _one = APPS.lock().await;
+    let found = Found::scan().await;
+    let apps = keep_in_line(state, &found).await;
+    (found, apps)
+}
+
 pub async fn sync(state: &State) -> Result<()> {
-    keep_in_line(state, &Found::scan().await).await.map(drop)
+    tidied(state).await.1.map(drop)
 }
 
 pub fn ours(app: &Value) -> bool {
@@ -537,8 +524,8 @@ pub fn ours(app: &Value) -> bool {
 }
 
 pub async fn list(state: &State) -> Result<Vec<Game>> {
-    let found = Found::scan().await;
-    let apps = match keep_in_line(state, &found).await {
+    let (found, apps) = tidied(state).await;
+    let apps = match apps {
         Ok(apps) => apps,
         Err(err) => {
             warn!("Games in Sunshine: {err:#}");
@@ -549,20 +536,20 @@ pub async fn list(state: &State) -> Result<Vec<Game>> {
     let store_ids: Vec<String> = found.xbox.iter().filter_map(|g| g.store_id.clone()).collect();
     let store_art = art::store(&store_ids).await;
     let steam_named: HashMap<&str, u32> = apps.iter().filter_map(|a| Some((a.get("name")?.as_str()?, steam_launch_of(a)?))).collect();
-    let mut epic_art: HashMap<&str, (Option<String>, String)> = HashMap::new();
-    for g in &found.epic {
-        let mut picture = art::epic(&g.ns, &g.item, &g.app, &g.name);
-        let mut label = g.name.clone();
-        // Epic's cache has no picture for some games: the same game's on Steam, by title.
-        if picture.is_none()
-            && let Some((id, steam_name)) = art::steam_search(&g.name).await
-        {
-            picture = art::steam(&[id]).await.get(&id).and_then(|i| i.art.clone());
-            if egstore::norm(&steam_name) == egstore::norm(&g.name) {
-                label = egstore::clean(&steam_name);
-            }
-        }
-        epic_art.insert(&g.name, (picture, label));
+    let mut epic_art: HashMap<&str, (Option<String>, String)> =
+        found.epic.iter().map(|g| (g.name.as_str(), (art::epic(&g.ns, &g.item, &g.app, &g.name), g.name.clone()))).collect();
+    let bare: Vec<&EpicGame> = found.epic.iter().filter(|g| epic_art[g.name.as_str()].0.is_none()).collect();
+    let mut on_steam = Vec::new();
+    for eight in bare.chunks(8) {
+        on_steam.extend(futures_util::future::join_all(eight.iter().map(|g| async move { (*g, art::steam_search(&g.name).await) })).await);
+    }
+    let ids: Vec<u32> = on_steam.iter().filter_map(|(_, hit)| Some(hit.as_ref()?.0)).collect();
+    let steam_art = art::steam(&ids).await;
+    for (g, hit) in on_steam {
+        let Some((id, steam_name)) = hit else { continue };
+        let same = egstore::norm(&steam_name) == egstore::norm(&g.name);
+        let label = if same { egstore::clean(&steam_name) } else { g.name.clone() };
+        epic_art.insert(&g.name, (steam_art.get(&id).and_then(|i| i.art.clone()), label));
     }
     let recent = recent();
     let mut games: Vec<Game> = host

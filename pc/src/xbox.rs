@@ -13,12 +13,10 @@ pub struct XboxGame {
     pub store_id: Option<String>,
 }
 
-/// The Minecraft Launcher: Java Edition reads no controller, and runs from outside the game
-/// folder, so End couldn't close it.
+/// The Minecraft Launcher: the game runs outside this folder, so End couldn't close it.
 const SKIP: &[&str] = &["Microsoft.4297127D64EC6"];
 
-/// `.GamingRoot`: "RGBX", 4 more bytes, then UTF-16 folder names (relative to the drive),
-/// each ending in a 0.
+/// `.GamingRoot`: "RGBX", 4 more bytes, then UTF-16 folder names, each ending in a 0.
 fn gaming_root_dirs(bytes: &[u8]) -> Vec<String> {
     if bytes.len() < 8 || &bytes[..4] != b"RGBX" {
         return Vec::new();
@@ -125,8 +123,7 @@ fn parse_config(xml: &str) -> Option<Config> {
     Some(Config { name, publisher, app_id, display_name, store_id })
 }
 
-/// Windows' publisher id, as in a package family name: the first 8 bytes of SHA-256 over the
-/// publisher (UTF-16), shifted to 65 bits, as 13 characters of Crockford base32.
+/// The first 8 bytes of SHA-256 over the UTF-16 publisher, as 13 characters of Crockford base32.
 fn publisher_id(publisher: &str) -> String {
     let utf16: Vec<u8> = publisher.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let hash = Sha256::digest(&utf16);

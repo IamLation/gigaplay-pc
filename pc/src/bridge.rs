@@ -6,7 +6,7 @@ use crate::{
     local::{Ask, Stream},
 };
 
-/// The car's apps, in its order (web/src/app/lib/pc-apps.js).
+/// The ids and their order are the car's.
 pub const CATALOG: [(&str, &str, &str); 12] = [
     ("netflix", "Netflix", "https://www.netflix.com/browse"),
     ("youtubetv", "YouTube TV", "https://tv.youtube.com/"),
@@ -22,11 +22,25 @@ pub const CATALOG: [(&str, &str, &str); 12] = [
     ("spotify", "Spotify", "https://open.spotify.com/"),
 ];
 
-/// Where a catalog app used to open, still known as that app.
-pub const MOVED: [(&str, &str); 1] = [("primevideo", "https://www.amazon.com/gp/video/storefront")];
+const MOVED: [(&str, &str); 1] = [("primevideo", "https://www.amazon.com/gp/video/storefront")];
 
 pub fn site(id: &str) -> Option<&'static str> {
     CATALOG.iter().find(|(each, ..)| *each == id).map(|(.., url)| *url)
+}
+
+pub fn app_of(url: &str) -> &'static str {
+    let asked = host(url);
+    let on = |site: &str| {
+        let site = host(site);
+        asked == site || site.strip_prefix("www.").is_some_and(|domain| asked == domain || asked.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
+    };
+    CATALOG.iter().find(|(.., site)| on(site)).map(|(id, ..)| *id).or_else(|| MOVED.iter().find(|(_, site)| on(site)).map(|(id, _)| *id)).unwrap_or("other")
+}
+
+fn host(url: &str) -> String {
+    let authority = url.strip_prefix("https://").unwrap_or_default().split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    host.split(':').next().unwrap_or_default().to_ascii_lowercase()
 }
 
 pub fn may_open(url: &str) -> bool {
@@ -82,14 +96,15 @@ pub enum FromPage {
     UnlinkAll,
     Cars,
     Unlink { id: String },
-    Pin { pin: String },
-    NoPin,
+    Pin { pin: String, old: Option<String> },
+    NoPin { old: String },
+    ForgotPin,
+    PinOffered,
     Games,
     Services,
     SignIn { app: String },
     SignOut { app: String },
     StartWithWindows { on: bool },
-    CheckUpdates,
     OpenLogs,
     Licenses,
     Repair,
@@ -153,6 +168,7 @@ pub fn status(seen: &Seen) -> Value {
         "awake": answer.filter(|s| s.set_up).map(|s| s.awake),
         "auto_update": answer.map(|s| s.auto_update),
         "pin": answer.map(|s| s.pin),
+        "offer_pin": answer.is_some_and(|s| s.offer_pin),
         "online": answer.is_some_and(|s| s.online),
         "stream": stream,
         "playing": answer.and_then(|s| s.playing.clone()),
@@ -177,7 +193,6 @@ pub fn games(list: &[Value]) -> Value {
 const OFFLINE: &str = "Couldn’t reach Gigaplay. Check this PC’s internet and try again.";
 const STOPPED: &str = "Gigaplay’s service isn’t running. Repair starts it again.";
 
-/// The cars linked to this PC; `cars` null when the service or the media server is too old to say.
 pub fn cars(answer: anyhow::Result<crate::local::Status>) -> Value {
     match answer {
         Ok(status) if too_old(&status) => json!({ "kind": "cars", "cars": null }),
@@ -230,8 +245,11 @@ mod tests {
         assert_eq!(parse(r#"{"do":"sign_out","app":"peacock"}"#), Some(FromPage::SignOut { app: "peacock".into() }));
         assert_eq!(parse(r#"{"do":"cars"}"#), Some(FromPage::Cars));
         assert_eq!(parse(r#"{"do":"unlink","id":"0d52521379b0eeea"}"#), Some(FromPage::Unlink { id: "0d52521379b0eeea".into() }));
-        assert_eq!(parse(r#"{"do":"pin","pin":"2468"}"#), Some(FromPage::Pin { pin: "2468".into() }));
-        assert_eq!(parse(r#"{"do":"no_pin"}"#), Some(FromPage::NoPin));
+        assert_eq!(parse(r#"{"do":"pin","pin":"2468"}"#), Some(FromPage::Pin { pin: "2468".into(), old: None }));
+        assert_eq!(parse(r#"{"do":"pin","pin":"2468","old":"1357"}"#), Some(FromPage::Pin { pin: "2468".into(), old: Some("1357".into()) }));
+        assert_eq!(parse(r#"{"do":"no_pin","old":"1357"}"#), Some(FromPage::NoPin { old: "1357".into() }));
+        assert_eq!(parse(r#"{"do":"forgot_pin"}"#), Some(FromPage::ForgotPin));
+        assert_eq!(parse(r#"{"do":"pin_offered"}"#), Some(FromPage::PinOffered));
         for bad in [
             r#"{"do":"ask","ask":"code"}"#,
             r#"{"do":"ask","ask":"unlink_all"}"#,
@@ -242,6 +260,7 @@ mod tests {
             r#"{"do":"window","act":"fullscreen"}"#,
             r#"{"do":"window","act":"caption","max":{"x":"812"}}"#,
             r#"{"do":"unlink"}"#,
+            r#"{"do":"no_pin"}"#,
         ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
@@ -267,6 +286,8 @@ mod tests {
         assert_eq!(home["switch"], json!({ "do": "off", "label": "Turn off" }));
         assert_eq!(home["main"], Value::Null);
         assert_eq!(home["awake"], true);
+        assert_eq!(home["offer_pin"], false);
+        assert_eq!(status(&Seen::Answer(Box::new(Status { offer_pin: true, ..ready() })))["offer_pin"], true);
         assert_eq!(home["rows"][0], json!({ "name": "Gigaplay’s server", "value": "Connected", "tone": "good" }));
 
         let playing = status(&Seen::Answer(Box::new(Status { stream: Stream::Playing, playing: Some("Cyberpunk 2077".into()), ..ready() })));
@@ -321,6 +342,27 @@ mod tests {
         assert!(CATALOG.iter().all(|(.., url)| url.starts_with("https://") && !url.contains(' ')));
         assert_eq!(site("peacock"), Some("https://www.peacocktv.com/"));
         assert_eq!(site("https://evil.example/"), None);
+    }
+
+    #[test]
+    fn the_app_is_the_catalogs_by_its_host() {
+        for (url, app) in [
+            ("https://www.netflix.com/browse", "netflix"),
+            ("https://netflix.com/watch/1", "netflix"),
+            ("https://WWW.PEACOCKTV.COM:443/", "peacock"),
+            ("https://www.primevideo.com/", "primevideo"),
+            ("https://www.primevideo.com/detail/0ABC/ref=atv_hm", "primevideo"),
+            ("https://www.amazon.com/gp/video/storefront", "primevideo"),
+            ("https://tv.youtube.com/", "youtubetv"),
+            ("https://play.hbomax.com/", "hbomax"),
+            ("https://www.youtube.com/", "other"),
+            ("https://evilnetflix.com/", "other"),
+            ("https://www.netflix.com.evil.example/", "other"),
+            ("https://www.netflix.com@evil.example/", "other"),
+            ("https://example.com/?u=https://www.netflix.com/", "other"),
+        ] {
+            assert_eq!(app_of(url), app, "{url}");
+        }
     }
 
     #[test]

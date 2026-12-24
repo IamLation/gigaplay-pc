@@ -40,8 +40,6 @@ fn run_service() -> Result<()> {
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-        // Going to sleep: the car hears it now instead of waiting out a silent connection.
-        // Windows gives a couple of seconds.
         ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
             if crate::agent::tell_server(&crate::agent::sleep_message()) {
                 info!("going to sleep: told the media server");
@@ -71,13 +69,10 @@ fn run_service() -> Result<()> {
     Ok(())
 }
 
-/// `NT SERVICE\GigaplayPC`, the service's own SID.
 pub fn sid() -> Result<String> {
     crate::acl::sid_of(&format!(r"NT SERVICE\{NAME}"))
 }
 
-/// Whether the service starts with its own SID.
-/// The service's SID type; `None` without the service, or when it can't be read.
 pub fn sid_type() -> Option<ServiceSidType> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).ok()?;
     manager.open_service(NAME, ServiceAccess::QUERY_CONFIG).and_then(|service| service.get_config_service_sid_info()).ok()
@@ -94,13 +89,11 @@ pub fn give_own_sid() -> Result<()> {
     Ok(())
 }
 
-/// In the service: whether this run has it (it comes at a start).
 pub fn runs_with_own_sid() -> bool {
     static RUNS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *RUNS.get_or_init(|| sid().is_ok_and(|sid| crate::acl::runs_as(&sid)))
 }
 
-/// Creates the service, or brings it up to date for its next start.
 pub fn configure() -> Result<()> {
     let exe = crate::install::install_dir().join(crate::install::EXE);
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
@@ -168,7 +161,6 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
-/// "running", "stopped", "missing", another state's name, or "unknown". Needs no rights.
 pub fn state_of(name: &str) -> String {
     let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
         return "unknown".into();

@@ -24,7 +24,6 @@ mod page;
 mod pagepipe;
 mod pin;
 mod pinned;
-mod probe;
 mod session;
 mod setup;
 mod signins;
@@ -35,6 +34,7 @@ mod sunshine;
 mod tray;
 mod ui;
 mod update;
+mod usage;
 mod win;
 mod window;
 mod winsvc;
@@ -70,6 +70,7 @@ fn main() {
             ui::run_app(cmd == "code", has("--tray"), has("--window"), has("--restarted"))
         }
         "repair" => install::as_admin(&args, ui::Mode::Repair),
+        "forget-pin" => pin::forget(),
         // Sunshine runs these before and after each app: they must never fail.
         "stream-sound" => {
             sound::run();
@@ -90,7 +91,6 @@ fn main() {
         "steam-game" => steam::launch(&args[1..]),
         "open-app" => chrome::open(&args[1..]),
         "sign-ins" => signins::diagnose(),
-        // Sunshine runs this when the car stops an app: it must never fail.
         "close-app" => {
             chrome::close();
             Ok(())
@@ -110,9 +110,8 @@ fn main() {
 
 fn fail(cmd: &str, quiet: bool, err: anyhow::Error) -> ! {
     error!("{cmd} failed: {err:#}");
-    // The installer shows what setup --quiet prints.
     eprintln!("{err:#}");
-    if !quiet && matches!(cmd, "setup" | "app" | "code" | "repair" | "install" | "uninstall-ui" | "sign-ins") {
+    if !quiet && matches!(cmd, "setup" | "app" | "code" | "repair" | "install" | "uninstall-ui" | "sign-ins" | "forget-pin") {
         ui::message("Gigaplay for PC", &format!("Something went wrong.\n\n{err:#}"));
     }
     std::process::exit(1);
@@ -127,8 +126,6 @@ fn init_logs(stdout: bool) -> Option<tracing_appender::non_blocking::WorkerGuard
     use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
     let filter = EnvFilter::try_from_env("GIGAPLAY_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    // No log file where the logs folder can't be made or written: only administrators and the
-    // service may.
     let dir = install::logs_dir();
     let appender = state::make_dir(&dir).ok().and_then(|()| {
         tracing_appender::rolling::Builder::new()

@@ -42,6 +42,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemInformation",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
@@ -63,12 +64,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_JobObjects",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    "Win32_System_Performance",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [features]
-# GigaplaySetup.exe: the program with Sunshine and the controller driver inside, from GIGAPLAY_PAYLOAD.
 bundle = []
 
 [profile.release]

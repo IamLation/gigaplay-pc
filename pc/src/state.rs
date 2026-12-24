@@ -12,10 +12,9 @@ use crate::acl;
 
 pub const DEFAULT_SERVER: &str = "https://media.gigaplay.app:8443";
 const STATE: &str = "state.json";
+const DAMAGED: &str = "state.json.damaged";
 const LINK: &str = "link.json";
 
-/// In the program folder, which only administrators and the service may write: nothing there can
-/// be planted.
 pub fn data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("gigaplay-test-{}", std::process::id()));
@@ -23,27 +22,19 @@ pub fn data_dir() -> PathBuf {
     crate::install::install_dir().join("data")
 }
 
-/// List, read, run, and add files and folders; not delete.
+/// List, read, run, add files and folders; not delete.
 const FOLDER_ONLY: &str = "0x1200af";
 
-/// The service's entries on a folder of ours, and LocalService's the same while `local_service`: on
-/// the folder itself everything but deleting, so neither can move or replace it; on what is
-/// inside, read, write, run and delete.
 pub fn service_aces(sid: Option<&str>, local_service: bool) -> String {
     let accounts = sid.into_iter().chain((sid.is_some() && local_service).then_some("LS"));
     accounts.map(|account| format!("(A;;{FOLDER_ONLY};;;{account})(A;OICIIO;{};;;{account})", acl::MODIFY)).collect()
 }
 
-/// The data and logs folders' entries: SYSTEM and Administrators everything, a file's owner only
-/// reading its permissions, and the service's (`service_aces`). Nobody else, not even everyone's
-/// read and run of the program folder.
+/// OW (owner rights) keeps a file's owner from changing its permissions.
 pub fn private_aces(sid: Option<&str>, local_service: bool) -> String {
     format!("(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;RC;;;OW){}", service_aces(sid, local_service))
 }
 
-/// Whether LocalService still has rights in the program folder: the hand-over isn't done. Read
-/// from the program folder's own list and the program's, which LocalService can't change: a reset
-/// that stopped partway leaves the program's entries as they were.
 pub fn local_service_kept() -> bool {
     local_service_kept_in(&crate::install::install_dir())
 }
@@ -52,11 +43,6 @@ fn local_service_kept_in(program: &Path) -> bool {
     [program.to_path_buf(), program.join(crate::install::EXE)].iter().any(|path| acl::sddl_of(path).is_some_and(|sddl| sddl.contains(";;;LS)")))
 }
 
-/// Makes sure the data or logs folder at `dir` is a folder itself with its own protected list
-/// (`private_aces`), owned by Administrators, SYSTEM or the service, or by LocalService while it
-/// keeps its rights if the folder still has exactly the list it was made with. An elevated run
-/// deletes anything else there, a link as the link, and makes the folder again; other runs only
-/// make a missing one, so the service never deletes its own.
 pub fn make_dir(dir: &Path) -> Result<()> {
     let sid = crate::winsvc::sid().ok();
     let local_service = sid.is_some() && local_service_kept();
@@ -82,7 +68,6 @@ pub fn make_dir(dir: &Path) -> Result<()> {
     acl::make_dir(dir, &format!("{owner}D:P{}", private_aces(sid.as_deref(), local_service)))
 }
 
-/// Where versions before this one kept their state.
 fn old_data_dir() -> PathBuf {
     if cfg!(test) {
         return std::env::temp_dir().join(format!("gigaplay-old-{}", std::process::id()));
@@ -90,13 +75,6 @@ fn old_data_dir() -> PathBuf {
     crate::win::program_data().join("Gigaplay")
 }
 
-/// Makes the data folder where it isn't one yet, and only then: once any install has run, this does
-/// nothing. Only for a service of an earlier version, which never had a SID of its own (`sid_type`
-/// None, not `Unrestricted`), an earlier version's state comes over from C:\ProgramData\Gigaplay
-/// into it: only state.json and link.json (their values) and the off, keep-awake and Sunshine
-/// markers, each only if it is a file itself, with one name and under 1 MB, read while the old
-/// folder is held so nobody can move it. Anywhere else the data folder starts empty, and the PC
-/// is linked again. Then what is at that old path goes, a link as the link.
 pub fn take_over() -> Result<()> {
     take_over_from(&old_data_dir(), &data_dir(), crate::winsvc::sid_type())
 }
@@ -125,7 +103,6 @@ fn take_over_from(old: &Path, data: &Path, sid_type: Option<ServiceSidType>) -> 
     Ok(())
 }
 
-/// Deletes what is at the old data folder's path, a link as the link. What can't go is left.
 pub fn remove_old_data_dir() {
     remove_old(&old_data_dir());
 }
@@ -138,17 +115,23 @@ fn remove_old(old: &Path) {
     }
 }
 
-/// A file itself, with one name and under 1 MB, that reads as `T`: only its values come along.
 fn carried<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_slice(&acl::read_small(path, 1 << 20).ok()?).ok()
 }
 
-/// Writes the file `name` in the folder `dir` anew, as a new file moved over it.
-fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+pub fn put(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let (path, tmp) = (dir.join(name), dir.join(format!("{name}.tmp")));
-    let _ = fs::remove_file(&tmp);
-    fs::File::create_new(&tmp).and_then(|mut file| file.write_all(bytes)).with_context(|| format!("write {}", tmp.display()))?;
+    write_new(&tmp, bytes)?;
     fs::rename(&tmp, &path).with_context(|| format!("replace {}", path.display()))
+}
+
+pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    let _ = fs::remove_file(path);
+    let written = fs::File::create_new(path).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()
+    });
+    written.with_context(|| format!("write {}", path.display()))
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -179,16 +162,31 @@ pub struct State {
 }
 
 impl State {
-    fn path() -> PathBuf {
-        data_dir().join(STATE)
+    pub fn load() -> Result<State> {
+        Self::load_in(&data_dir())
     }
 
-    pub fn load() -> Result<State> {
-        match fs::read_to_string(Self::path()) {
-            Ok(text) => serde_json::from_str(&text).context("state.json is damaged"),
+    fn load_in(dir: &Path) -> Result<State> {
+        match fs::read(dir.join(STATE)) {
+            Ok(bytes) => serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).context("state.json is damaged"),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(State::default()),
             Err(err) => Err(err).context("read state.json"),
         }
+    }
+
+    pub fn load_or_new() -> Result<State> {
+        Self::load_or_new_in(&data_dir())
+    }
+
+    fn load_or_new_in(dir: &Path) -> Result<State> {
+        Self::load_in(dir).or_else(|err| {
+            if !err.is::<serde_json::Error>() {
+                return Err(err);
+            }
+            fs::rename(dir.join(STATE), dir.join(DAMAGED)).context("keep the damaged state.json")?;
+            tracing::warn!("{err:#}; kept as {DAMAGED}, and this PC is set up anew");
+            Ok(State::default())
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -207,7 +205,6 @@ impl State {
     }
 }
 
-/// What the service asks for this PC's link code with, for the window (`local::Ask::Code`).
 #[derive(Serialize, Deserialize)]
 pub struct Link {
     pub server: String,
@@ -230,7 +227,6 @@ impl Link {
     }
 }
 
-/// Into the data folder, made first if missing.
 pub fn write_json<T: Serialize>(name: &str, value: &T) -> Result<()> {
     let dir = data_dir();
     make_dir(&dir)?;
@@ -251,10 +247,15 @@ pub fn host_name() -> String {
 }
 
 #[cfg(test)]
+pub fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ALONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A service of an earlier version: no SID of its own.
     const EARLIER: Option<ServiceSidType> = Some(ServiceSidType::None);
 
     fn folder(name: &str) -> PathBuf {
@@ -292,6 +293,27 @@ mod tests {
         for file in [STATE, LINK] {
             assert!(!acl::sddl_at(&dir.join(file)).contains(";;;BU)"), "{file}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn setup_mends_a_damaged_state_and_nothing_else_reads_past_it() {
+        let dir = std::env::temp_dir().join(format!("gigaplay-damaged-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(State::load_in(&dir).unwrap().device_id.is_none(), "none yet");
+        put(&dir, STATE, br#"{"device_id":"d"}"#).unwrap();
+        assert_eq!(State::load_or_new_in(&dir).unwrap().device_id.as_deref(), Some("d"));
+        put(&dir, STATE, b"\xef\xbb\xbf{\"device_id\":\"d\"}").unwrap();
+        assert_eq!(State::load_in(&dir).unwrap().device_id.as_deref(), Some("d"), "a byte order mark is no damage");
+        for damaged in [&b""[..], &[0; 64], b"\xff\xfe{}", br#"{"device_id":"#] {
+            put(&dir, STATE, damaged).unwrap();
+            assert_eq!(State::load_in(&dir).err().map(|err| err.to_string()).as_deref(), Some("state.json is damaged"));
+            assert!(State::load_or_new_in(&dir).unwrap().device_id.is_none());
+            assert_eq!(fs::read(dir.join(DAMAGED)).unwrap(), damaged, "kept");
+            assert!(!dir.join(STATE).exists());
+        }
+        fs::create_dir(dir.join(STATE)).unwrap();
+        assert!(State::load_or_new_in(&dir).is_err(), "one that can't be read may be whole");
         fs::remove_dir_all(&dir).unwrap();
     }
 

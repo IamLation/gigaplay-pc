@@ -33,7 +33,12 @@ pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
     text.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
-/// Little-endian UTF-16, as Windows writes text into files.
+pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let moved = unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
+    if moved == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+}
+
 pub fn utf16(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
     String::from_utf16_lossy(&units)
@@ -54,18 +59,24 @@ pub fn shell_execute(verb: &str, file: impl AsRef<OsStr>, params: &str, show: SH
     Ok(())
 }
 
+/// # Safety
+/// `text` is null (then this is empty) or ends with a 0.
+pub unsafe fn text(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    let len = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len) })
+}
+
 fn known_folder(id: &GUID, fallback: &str) -> PathBuf {
     let mut path = std::ptr::null_mut();
     let found = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path) } == 0;
-    let folder = found.then(|| {
-        let len = (0..).take_while(|&i| unsafe { *path.add(i) } != 0).count();
-        PathBuf::from(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(path, len) }))
-    });
+    let folder = found.then(|| PathBuf::from(unsafe { text(path) }));
     unsafe { windows_sys::Win32::System::Com::CoTaskMemFree(path as *const _) };
     folder.unwrap_or_else(|| PathBuf::from(fallback))
 }
 
-/// At most the last `max` bytes.
 pub fn file_tail(path: &Path, max: u64) -> std::io::Result<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path)?;
@@ -76,7 +87,6 @@ pub fn file_tail(path: &Path, max: u64) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// A path as Windows compares it: backslashes, none at the end, any case.
 pub fn path_key(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -109,7 +119,6 @@ pub fn system_dir() -> PathBuf {
     known_folder(&FOLDERID_System, r"C:\Windows\System32")
 }
 
-/// Every process's id and program name, which needs no access to the processes themselves.
 pub fn processes() -> Vec<(u32, String)> {
     let mut found = Vec::new();
     unsafe {
@@ -130,7 +139,6 @@ pub fn processes() -> Vec<(u32, String)> {
     found
 }
 
-/// Calls `each` with every top-level window until it returns false.
 pub fn each_window(mut each: impl FnMut(HWND) -> bool) {
     unsafe extern "system" fn call(window: HWND, data: LPARAM) -> BOOL {
         let each = unsafe { &mut *(data as *mut &mut dyn FnMut(HWND) -> bool) };
@@ -146,8 +154,6 @@ pub fn window_process(window: HWND) -> u32 {
     pid
 }
 
-/// The largest window process `pid` shows (its full-screen one: the screen): its handle, its size
-/// in pixels and its dots per inch (96 at 100%).
 pub fn largest_window(pid: u32) -> Option<(HWND, u32, u32, u32)> {
     use windows_sys::Win32::{
         Foundation::RECT,
@@ -186,7 +192,6 @@ pub fn reg_set_number(hive: HKEY, key: &str, name: &str, number: u32) -> Result<
     reg_set(hive, key, name, windows_sys::Win32::System::Registry::REG_DWORD, &number.to_le_bytes())
 }
 
-/// Creates the key if it's missing.
 fn reg_set(hive: HKEY, key: &str, name: &str, kind: REG_VALUE_TYPE, bytes: &[u8]) -> Result<()> {
     let mut opened = std::ptr::null_mut();
     let created = unsafe {
@@ -219,7 +224,6 @@ pub fn reg_text(hive: HKEY, key: &str, name: &str) -> Option<String> {
     reg_text_in_view(hive, key, name, 0)
 }
 
-/// In one registry view: `RRF_SUBKEY_WOW6432KEY` (WOW6432Node) or `RRF_SUBKEY_WOW6464KEY`, or 0.
 pub fn reg_text_in_view(hive: HKEY, key: &str, name: &str, view: REG_ROUTINE_FLAGS) -> Option<String> {
     let mut buffer = vec![0u16; 2048];
     let mut size = (buffer.len() * 2) as u32;
@@ -244,12 +248,10 @@ pub fn reg_bytes(hive: HKEY, key: &str, name: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// Opens an address in the default browser, or a folder or file as Explorer does.
 pub fn open(target: impl AsRef<OsStr>) -> Result<()> {
     shell_execute("open", target, "", windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL)
 }
 
-/// Puts text on the clipboard.
 pub fn copy_text(text: &str) -> Result<()> {
     use windows_sys::Win32::System::{
         DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},

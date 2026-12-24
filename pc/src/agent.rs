@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
@@ -15,7 +16,9 @@ use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
 use tracing::{info, warn};
 
 use crate::{
-    VERSION, games,
+    VERSION,
+    api::within,
+    games,
     local::Car,
     session::{self, StartParams},
     state::{self, State},
@@ -28,7 +31,6 @@ static SET_UP: AtomicBool = AtomicBool::new(false);
 
 static OUT: std::sync::Mutex<Option<UnboundedSender<Message>>> = std::sync::Mutex::new(None);
 
-/// What this PC asked the media server, by the `r` its answer carries.
 static ASKED: std::sync::Mutex<Vec<(String, oneshot::Sender<Value>)>> = std::sync::Mutex::new(Vec::new());
 static ASKS: AtomicU64 = AtomicU64::new(0);
 
@@ -38,7 +40,6 @@ fn forget(r: &str) -> Option<oneshot::Sender<Value>> {
     Some(asked.swap_remove(at).1)
 }
 
-/// Asks the media server and waits for its answer: nothing within `within` is a server too old to know the question.
 async fn ask_server(mut question: Value, within: Duration) -> Result<Option<Value>> {
     let r = format!("pc{}", ASKS.fetch_add(1, Ordering::SeqCst));
     question["r"] = json!(r);
@@ -55,7 +56,6 @@ async fn ask_server(mut question: Value, within: Duration) -> Result<Option<Valu
     Ok(answer)
 }
 
-/// Ends every car's link to this PC: each needs a new code to connect again. → how many cars
 pub async fn unlink_all() -> Result<u64> {
     let answer = ask_server(json!({ "t": "unlink_all" }), Duration::from_secs(10)).await?.context("Gigaplay didn't answer")?;
     let cars = answer.get("cars").and_then(Value::as_u64).unwrap_or(0);
@@ -63,18 +63,38 @@ pub async fn unlink_all() -> Result<u64> {
     Ok(cars)
 }
 
-/// The cars linked to this PC, or nothing from a media server too old to list them.
 pub async fn cars() -> Result<Option<Vec<Car>>> {
     let answer = ask_server(json!({ "t": "cars" }), Duration::from_secs(5)).await?;
     Ok(answer.and_then(|answer| serde_json::from_value(answer.get("cars")?.clone()).ok()))
 }
 
-/// Ends one car's link to this PC. → 1, 0 when it had none, or nothing from a media server too old to know
 pub async fn unlink(car: &str) -> Result<Option<u64>> {
     let answer = ask_server(json!({ "t": "unlink", "car": car }), Duration::from_secs(10)).await?;
     let cars = answer.and_then(|answer| answer.get("cars").and_then(Value::as_u64));
     info!(?cars, "unlinked a car");
     Ok(cars)
+}
+
+static KNOWN: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+fn greet(car: String) {
+    if !crate::pin::may_offer() || KNOWN.lock().is_ok_and(|known| known.contains(&car)) {
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(Some(cars)) = cars().await else { return };
+        if !just_linked(&cars, &car) {
+            let _ = KNOWN.lock().map(|mut known| known.insert(car));
+        } else if crate::pin::may_offer() {
+            info!("a car linked: the window offers a PIN");
+            crate::pin::offer(true);
+        }
+    });
+}
+
+/// The media server notes a car's use at most once a day: on a link's first day `used` is `linked`.
+fn just_linked(cars: &[Car], car: &str) -> bool {
+    cars.iter().any(|each| each.id == car && each.linked.is_some() && each.linked == each.used)
 }
 
 pub fn tell_server(message: &Value) -> bool {
@@ -131,6 +151,19 @@ pub fn ws_url(server: &str, path: &str) -> String {
         base.to_string()
     };
     format!("{base}{path}")
+}
+
+pub type Line = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+pub async fn open_line(server: &str, path: &str, hello: &Value, limit: Duration) -> Result<Line> {
+    within(limit, async {
+        // `true` turns Nagle off.
+        let (mut ws, _) = connect_async_with_config(ws_url(server, path).as_str(), None, true).await?;
+        ws.send(Message::text(hello.to_string())).await?;
+        anyhow::Ok(ws)
+    })
+    .await
+    .context("connect to the media server")
 }
 
 #[derive(Deserialize)]
@@ -192,8 +225,10 @@ enum FromServer {
     Other,
 }
 
+const CONNECT_WITHIN: Duration = Duration::from_secs(15);
+const RETRY_WITHIN: Duration = Duration::from_secs(60);
+
 pub async fn run(mut stop: watch::Receiver<bool>) {
-    // After an update from a version that kept its state in ProgramData.
     if let Err(err) = state::take_over() {
         warn!("{err:#}");
     }
@@ -211,7 +246,6 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
             if session::active() {
                 return;
             }
-            // Sunshine resting until the car needs it: its settings and games wait for then.
             if crate::demand::controlled() && !crate::demand::running() {
                 session::adopt_left_running(&state).await;
                 return;
@@ -220,7 +254,6 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
             if let Err(err) = sunshine::update_settings(&state).await {
                 warn!("Sunshine's settings: {err:#}");
             }
-            // Sunshine may be restarting after a settings change.
             for _ in 0..10 {
                 match games::sync(&state).await {
                     Ok(()) => break,
@@ -260,13 +293,13 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
                 Ok(()) => info!("server connection closed"),
                 Err(err) => warn!("server connection: {err:#}"),
             }
-            backoff = if started.elapsed() > Duration::from_secs(60) { Duration::from_secs(2) } else { (backoff * 2).min(Duration::from_secs(60)) };
+            backoff = if started.elapsed() > Duration::from_secs(60) { Duration::from_secs(2) } else { (backoff * 2).min(RETRY_WITHIN) };
         } else {
             backoff = Duration::from_secs(60);
         }
 
         tokio::select! {
-            _ = sleep(backoff) => {}
+            _ = sleep(backoff.mul_f64(rand::random_range(0.4..1.0))) => {}
             _ = stop.changed() => return,
         }
     }
@@ -274,10 +307,8 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
 
 async fn connect(state: &State) -> Result<()> {
     let (device_id, device_key) = state.device()?;
-    let (ws, _) = connect_async_with_config(ws_url(&state.server(), "/pc/agent").as_str(), None, true).await.context("connect")?;
-    let (mut ws_tx, mut ws_rx) = ws.split();
     let hello = hello(state, device_id, device_key, crate::awake::wanted());
-    ws_tx.send(Message::text(hello.to_string())).await?;
+    let (mut ws_tx, mut ws_rx) = open_line(&state.server(), "/pc/agent", &hello, CONNECT_WITHIN).await?.split();
     info!("connected to the media server");
 
     let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
@@ -342,7 +373,7 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
         ONLINE.store(true, Ordering::SeqCst);
     }
     match message {
-        FromServer::Ok { update: Some(info) } | FromServer::Update(info) => offer_update(state, info),
+        FromServer::Ok { update: Some(info) } | FromServer::Update(info) => offer_update(info),
         FromServer::Ok { update: None } => {}
         FromServer::Start(params) => {
             info!(session = %params.s, w = params.w, h = params.h, fps = params.fps, kbps = params.kbps, "the car pressed Play");
@@ -386,17 +417,15 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
             info!(ok = reply["ok"].as_bool(), "a car entered the PIN");
             let _ = out.send(Message::text(reply.to_string()));
         }
-        FromServer::Games { r, .. } => {
+        FromServer::Games { r, car } => {
+            greet(car.unwrap_or_default());
             let (state, out) = (state.clone(), out.clone());
             tokio::spawn(async move {
-                // Sunshine off until the car needs it takes about 20 s to start: the list last given
-                // answers at once, and the list is read again behind it while Sunshine starts.
                 let kept = (crate::demand::controlled() && !crate::demand::running()).then(games::kept).flatten();
                 if let Some(list) = &kept {
                     let _ = out.send(Message::text(json!({ "t": "games", "r": r, "games": list }).to_string()));
                 }
-                // Play usually follows: Sunshine stays a while.
-                let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
+                let held = crate::demand::hold(&state, crate::demand::AFTER_LOOK).await;
                 if let Err(err) = &held {
                     warn!("Sunshine for the car's games: {err:#}");
                 }
@@ -415,8 +444,7 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
         FromServer::App { r, name, url, .. } => {
             let (state, out) = (state.clone(), out.clone());
             tokio::spawn(async move {
-                // The car starts it next: Sunshine stays a while.
-                let held = crate::demand::hold(&state, crate::demand::AFTER_PLAY).await;
+                let held = crate::demand::hold(&state, crate::demand::AFTER_LOOK).await;
                 if let Err(err) = &held {
                     warn!("Sunshine for the car's app: {err:#}");
                 }
@@ -436,41 +464,19 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
     }
 }
 
-fn offer_update(state: &State, info: UpdateInfo) {
+fn offer_update(info: UpdateInfo) {
     if info.v == VERSION {
         return;
     }
-    update::note_offered(&info.v);
+    let offered = info.v.clone();
+    update::note_offered(info);
     if !update::automatic() {
-        update::wait_for_yes(info);
-        return;
+        info!(version = %offered, "update available; automatic updates are off");
+    } else if update::recently_tried(&offered) {
+        warn!(%offered, running = VERSION, "already switched to this version and it didn't take; not trying again for a while");
+    } else {
+        update::install();
     }
-    if session::active() || session::lingering() {
-        info!(version = %info.v, "update waiting until the stream ends (or the game the car left is closed)");
-        let state = state.clone();
-        tokio::spawn(async move {
-            // Offers repeat at every reconnect: one waiter is enough.
-            static WAITING: AtomicBool = AtomicBool::new(false);
-            if WAITING.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            while session::active() || session::lingering() {
-                sleep(Duration::from_secs(5)).await;
-            }
-            WAITING.store(false, Ordering::SeqCst);
-            offer_update(&state, info);
-        });
-        return;
-    }
-    if update::recently_tried(&info.v) {
-        warn!(offered = %info.v, running = VERSION, "already switched to this version and it didn't take; not trying again for a while");
-        return;
-    }
-    tokio::spawn(async move {
-        if let Err(err) = update::apply(&info).await {
-            warn!("update to {} failed: {err:#}", info.v);
-        }
-    });
 }
 
 async fn probe(state: &State) -> Value {
@@ -509,8 +515,6 @@ async fn probe(state: &State) -> Value {
     report
 }
 
-/// Local and network paths blanked, to a quote, ": " or the line's end: they can hold a
-/// person's name.
 fn without_paths(text: &str) -> String {
     text.lines().map(blank_paths).collect::<Vec<_>>().join("\n")
 }
@@ -569,7 +573,29 @@ mod tests {
     }
 
     #[test]
+    fn a_media_server_that_doesnt_answer_is_given_up_and_one_that_does_hears_hello() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let hello = json!({ "t": "hello" });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let server = format!("http://{}", listener.local_addr().unwrap());
+            let err = open_line(&server, "/pc/agent", &hello, Duration::from_secs(1)).await.unwrap_err();
+            assert_eq!(format!("{err:#}"), "connect to the media server: no answer in 1 s");
+
+            drop(listener.accept().await.unwrap());
+            let answers = async {
+                let mut ws = tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap();
+                ws.next().await.unwrap().unwrap().to_text().unwrap().to_string()
+            };
+            let (line, heard) = tokio::join!(open_line(&server, "/pc/agent", &hello, Duration::from_secs(10)), answers);
+            assert!(line.is_ok());
+            assert_eq!(heard, r#"{"t":"hello"}"#);
+        });
+    }
+
+    #[test]
     fn answers_go_to_whoever_asked() {
+        let _alone = state::alone();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert!(runtime.block_on(cars()).is_err(), "not connected: an error at once, not a wait");
         let (answer, answered) = oneshot::channel();
@@ -582,7 +608,61 @@ mod tests {
     }
 
     #[test]
+    fn a_car_that_just_linked_brings_the_offer_of_a_pin_once() {
+        let _alone = state::alone();
+        crate::pin::never_offered();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let window = |line: &str| runtime.block_on(crate::local::answer(line)).offer_pin;
+        let status = r#"{"ask":"status"}"#;
+        let (out, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        *OUT.lock().unwrap() = Some(out.clone());
+        ONLINE.store(true, Ordering::SeqCst);
+        let mut comes = |car: &str| {
+            runtime.block_on(async {
+                greet(car.to_string());
+                sleep(Duration::from_millis(50)).await;
+                let Ok(question) = asked.try_recv() else { return false };
+                let mut answer: Value = serde_json::from_str(question.to_text().unwrap()).unwrap();
+                assert_eq!(answer["t"], "cars");
+                answer["cars"] = json!([
+                    { "id": "old", "label": "Tesla", "linked": "2026-12-15T00:00:00.000Z", "used": "2026-12-24T00:00:00.000Z" },
+                    { "id": "new", "label": "Tesla", "linked": "2026-12-24T09:00:00.000Z", "used": "2026-12-24T09:00:00.000Z" },
+                    { "id": "older", "label": null, "linked": null, "used": "2026-12-24T00:00:00.000Z" },
+                ]);
+                handle(&answer.to_string(), &State::default(), &out).await;
+                sleep(Duration::from_millis(50)).await;
+                true
+            })
+        };
+        for car in ["old", "older", "gone", ""] {
+            assert!(comes(car) && !window(status), "{car:?} didn't just link");
+            assert!(!comes(car), "{car:?} is asked about once");
+        }
+        assert!(comes("new") && window(status));
+        assert!(!window(r#"{"ask":"pin_offered"}"#), "Not now");
+        assert!(!comes("new") && !window(status), "once");
+
+        crate::pin::offer(true);
+        assert!(!window(r#"{"ask":"pin","pin":"2468"}"#), "one is set");
+        assert!(!window(r#"{"ask":"no_pin","old":"2468"}"#), "nor when it is taken off again");
+        for off in ["no_pin", "pin_forgotten"] {
+            window(r#"{"ask":"pin","pin":"2468"}"#);
+            crate::pin::never_offered();
+            if off == "pin_forgotten" {
+                std::fs::remove_file(state::data_dir().join("pin.json")).unwrap();
+            }
+            window(&json!({ "ask": off, "old": "2468" }).to_string());
+            assert!(crate::pin::length() == 0 && !crate::pin::may_offer(), "{off}: nor for one an earlier version set");
+        }
+
+        ONLINE.store(false, Ordering::SeqCst);
+        *OUT.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(state::data_dir());
+    }
+
+    #[test]
     fn the_media_server_hears_awake_and_sleep() {
+        let _alone = state::alone();
         let hello = hello(&State::default(), "pc1", "k", true);
         assert_eq!((hello["t"].as_str(), hello["awake"].as_bool()), (Some("hello"), Some(true)));
         assert_eq!(sleep_message().to_string(), r#"{"t":"sleep"}"#);

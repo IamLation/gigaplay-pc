@@ -2,10 +2,8 @@ use tracing::warn;
 
 const VIRTUAL: &[&str] = &["steam streaming speakers"];
 
-/// Sunshine captures Steam Streaming Speakers after their Windows volume: turned down or muted,
-/// the car hears nothing. So that device, and only that one, goes to full volume before each app.
+/// Sunshine captures Steam Streaming Speakers after their Windows volume.
 pub fn run() {
-    // A fault here must not reach Sunshine as a failed step.
     match std::panic::catch_unwind(ensure_full) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("stream sound: {err:#}"),
@@ -32,8 +30,7 @@ fn ensure_full() -> anyhow::Result<()> {
         let result = (|| -> anyhow::Result<()> {
             let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let devices = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-            let mut found = false;
-            for i in 0..devices.GetCount()? {
+            let full = |i| -> anyhow::Result<bool> {
                 let device = devices.Item(i)?;
                 let name = device.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
                 let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
@@ -41,9 +38,8 @@ fn ensure_full() -> anyhow::Result<()> {
                 let muted = volume.GetMute()?.as_bool();
                 if !is_virtual(&name) {
                     info!(level, muted, "output device");
-                    continue;
+                    return Ok(false);
                 }
-                found = true;
                 if muted {
                     volume.SetMute(BOOL::from(false), std::ptr::null())?;
                 }
@@ -51,6 +47,14 @@ fn ensure_full() -> anyhow::Result<()> {
                     volume.SetMasterVolumeLevelScalar(1.0, std::ptr::null())?;
                 }
                 info!(was_level = level, was_muted = muted, "the stream's output device: full volume");
+                Ok(true)
+            };
+            let mut found = false;
+            for i in 0..devices.GetCount()? {
+                found |= full(i).unwrap_or_else(|err| {
+                    warn!("an output device: {err:#}");
+                    false
+                });
             }
             if !found {
                 warn!("no virtual output device (Steam Streaming Speakers): Sunshine captures the PC's speakers, and the car's sound follows their volume");

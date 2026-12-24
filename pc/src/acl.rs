@@ -33,7 +33,6 @@ use windows_sys::Win32::{
 use crate::win::wide;
 
 const SDDL_REVISION_1: u32 = 1;
-/// Read, write, run and delete; not change who may.
 pub const MODIFY: &str = "0x1301bf";
 
 pub struct Descriptor(pub PSECURITY_DESCRIPTOR);
@@ -53,7 +52,6 @@ impl Drop for Descriptor {
     }
 }
 
-/// An account's SID as SDDL writes it.
 pub fn sid_of(account: &str) -> Result<String> {
     let (mut sid, mut domain) = (vec![0u8; 256], vec![0u16; 256]);
     let (mut sid_len, mut domain_len, mut kind) = (sid.len() as u32, domain.len() as u32, 0);
@@ -80,7 +78,6 @@ pub fn runs_as(sid: &str) -> bool {
     checked && member != 0
 }
 
-/// The parts of a security descriptor that `what` names, as SDDL.
 fn to_sddl(descriptor: &mut [u8], what: u32) -> Result<String> {
     let (mut text, mut len) = (std::ptr::null_mut(), 0);
     let made = unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, &mut len) };
@@ -90,8 +87,6 @@ fn to_sddl(descriptor: &mut [u8], what: u32) -> Result<String> {
     Ok(sddl)
 }
 
-/// The entry at `path` itself, never what a link points at, opened to read its attributes and to
-/// read and change its owner and access list.
 fn open_entry(path: &Path) -> io::Result<File> {
     fs::OpenOptions::new()
         .access_mode(READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES)
@@ -99,7 +94,6 @@ fn open_entry(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-/// Its attributes and its number of names (hard links).
 fn info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = unsafe { std::mem::zeroed() };
     match unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } {
@@ -116,7 +110,6 @@ fn is_folder(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
     info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 }
 
-/// The owner and access list of the open entry, as SDDL.
 fn read(file: &File) -> Result<String> {
     let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
@@ -128,8 +121,6 @@ fn read(file: &File) -> Result<String> {
     to_sddl(&mut buffer, what)
 }
 
-/// `sddl`'s owner and access list on the open entry, exactly: nothing is added from the folder
-/// above, and nothing is passed to what is inside.
 fn write(file: &File, sddl: &str) -> Result<()> {
     let descriptor = Descriptor::new(sddl)?;
     let inherit = if sddl.contains("D:P") { PROTECTED_DACL_SECURITY_INFORMATION } else { UNPROTECTED_DACL_SECURITY_INFORMATION };
@@ -138,16 +129,12 @@ fn write(file: &File, sddl: &str) -> Result<()> {
     Ok(())
 }
 
-/// `sddl`'s owner and access list, exactly, on the file or folder at `path`. A link there is
-/// refused: the check and the change are on one handle.
 pub fn set_entry(path: &Path, sddl: &str) -> Result<()> {
     let file = open_entry(path).with_context(|| format!("open {}", path.display()))?;
     ensure!(!is_link(&info(&file)?), "{} is a link", path.display());
     write(&file, sddl).with_context(|| format!("set who may use {}", path.display()))
 }
 
-/// `aces` as a folder (`OICIID`) or a file (`ID`) inside their folder inherits them: those that
-/// pass down (`OICI`, `OICIIO`), not those for the folder alone.
 fn inherited(aces: &str, folder: bool) -> String {
     aces.split_inclusive(')')
         .filter_map(|ace| {
@@ -158,13 +145,7 @@ fn inherited(aces: &str, folder: bool) -> String {
         .collect()
 }
 
-/// Makes the folder at `dir` and everything in it, but the folders `apart` in it, belong to
-/// Administrators and hold exactly what `aces` grant, each "(A;<flags>;<rights>;;;<account>)". A
-/// link at `dir` is refused. The folder gets `aces` as its protected list before its contents are
-/// listed, so nobody else can add to it meanwhile; then each folder inside, in turn. Inside, a link
-/// (the link itself, not what it points at), a file with more than one name, and an entry
-/// Administrators may not change are deleted; every other entry holds only the inherited form of
-/// `aces`. Each entry is set on its own, so nothing relies on Windows passing entries down.
+/// `dir` gets its list before its contents are read: nobody else can add to it meanwhile.
 pub fn secure_tree(dir: &Path, aces: &str, apart: &[PathBuf]) -> Result<()> {
     ensure!(aces.split_inclusive(')').all(|ace| ace.starts_with("(A;")), "{aces}: only allowing entries");
     set_entry(dir, &format!("O:BAD:PARAI{aces}"))?;
@@ -198,8 +179,6 @@ fn reset_inside(dir: &Path, folders: &str, files: &str, apart: &[PathBuf]) -> Re
     Ok(())
 }
 
-/// The entry at `path` itself, opened to change its owner and access list although its own list
-/// shuts Administrators out: with the right to restore and to take ownership, on only for this.
 fn taken(path: &Path) -> Result<File> {
     let _privileged = Privileged::on(&["SeRestorePrivilege", "SeTakeOwnershipPrivilege"]);
     fs::OpenOptions::new()
@@ -215,7 +194,6 @@ struct Privileges {
     each: [LUID_AND_ATTRIBUTES; 2],
 }
 
-/// Privileges of this process turned on, and back to what they were when it goes.
 struct Privileged {
     token: HANDLE,
     before: Privileges,
@@ -249,16 +227,13 @@ impl Drop for Privileged {
     }
 }
 
-/// Deletes the entry, a folder with what is in it; of a link, the link, not what it points at.
 fn remove_entry(path: &Path) -> Result<()> {
     fs::remove_dir_all(path).or_else(|_| fs::remove_file(path)).with_context(|| format!("remove {}", path.display()))
 }
 
-/// The folder at `path` itself, open, if it is one and not a link; `held`: so that nobody can move
-/// or delete it while open.
 fn real_folder(path: &Path, held: bool) -> Option<File> {
     let share = if held { FILE_SHARE_READ | FILE_SHARE_WRITE } else { FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE };
-    // Listing makes the handle count where sharing is checked; attributes alone don't.
+    // Windows checks sharing only on handles that can read data or list, not attributes alone.
     let file = fs::OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES)
         .share_mode(share)
@@ -268,18 +243,14 @@ fn real_folder(path: &Path, held: bool) -> Option<File> {
     info(&file).is_ok_and(|found| is_folder(&found) && !is_link(&found)).then_some(file)
 }
 
-/// The folder at `path` itself, if it is one and not a link, held so that nobody can move or delete
-/// it until the handle goes.
 pub fn hold_folder(path: &Path) -> Option<File> {
     real_folder(path, true)
 }
 
-/// Whether `path` names a folder itself, not a link.
 pub fn is_real_folder(path: &Path) -> bool {
     real_folder(path, false).is_some()
 }
 
-/// The owner and access list of the folder at `path` itself, as SDDL, if it is one and not a link.
 pub fn folder_sddl(path: &Path) -> Option<String> {
     real_folder(path, false).and_then(|file| read(&file).ok())
 }
@@ -289,7 +260,6 @@ pub fn sddl_at(path: &Path) -> String {
     sddl_of(path).unwrap()
 }
 
-/// The owner and access list of the entry at `path` itself, as SDDL, unless it is a link.
 pub fn sddl_of(path: &Path) -> Option<String> {
     let file = fs::OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
@@ -302,8 +272,6 @@ pub fn sddl_of(path: &Path) -> Option<String> {
     read(&file).ok()
 }
 
-/// Creates the folder at `path` with `sddl`'s owner and access list; something already there is an
-/// error.
 pub fn make_dir(path: &Path, sddl: &str) -> Result<()> {
     let descriptor = Descriptor::new(sddl)?;
     let attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: 0 };
@@ -311,8 +279,6 @@ pub fn make_dir(path: &Path, sddl: &str) -> Result<()> {
     Ok(())
 }
 
-/// What the file at `path` holds, if it is a file itself, not a link, with one name and at most
-/// `max` bytes.
 pub fn read_small(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut file = fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     let found = info(&file)?;
@@ -325,7 +291,6 @@ pub fn read_small(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Opened with READ_CONTROL.
 pub fn service_dacl(service: &Service) -> Result<String> {
     let handle = service.raw_handle() as _;
     let mut needed = 0;
@@ -337,7 +302,6 @@ pub fn service_dacl(service: &Service) -> Result<String> {
     to_sddl(&mut buffer, DACL_SECURITY_INFORMATION)
 }
 
-/// Opened with WRITE_DAC.
 pub fn set_service_dacl(service: &Service, sddl: &str) -> Result<()> {
     let descriptor = Descriptor::new(sddl)?;
     ensure!(

@@ -29,25 +29,20 @@ pub enum Ask {
     On,
     AwakeOn,
     AwakeOff,
-    /// This PC's link code, which the service asks the server for: the window can't read link.json.
     Code,
     UpdatesOn,
     UpdatesOff,
-    /// Ends every car's link to this PC (the media server's unlink_all).
     UnlinkAll,
-    /// The cars linked to this PC, from the media server.
     Cars,
-    /// Ends one car's link to this PC.
     Unlink,
     Games,
     Logs,
     InstallUpdate,
-    /// What `open-app` found on a site (`crate::probe`), for this service's log: the person's
-    /// own programs can't write it.
     Measured,
-    /// The PIN a car enters before it can play here, and taking it off.
     Pin,
     NoPin,
+    PinForgotten,
+    PinOffered,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,10 +54,16 @@ struct Request {
     found: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old: Option<String>,
 }
 
-/// A car linked to this PC, as the media server lists it: `label` and `linked` are null for a
-/// link made before it kept them.
+impl Request {
+    fn new(ask: Ask) -> Request {
+        Request { ask, car: None, found: None, pin: None, old: None }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 pub struct Car {
     pub id: String,
@@ -97,8 +98,7 @@ pub enum Part {
     Unknown,
 }
 
-/// The service may be newer than the window still open: new fields have defaults, and
-/// new values read as `Unknown`.
+/// The service may be newer than the window still open: a new field needs a default.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
 pub struct Status {
     #[serde(default)]
@@ -123,13 +123,12 @@ pub struct Status {
     pub on_demand: bool,
     #[serde(default)]
     pub own_sid: bool,
-    /// "Install updates automatically" (a service from before it always did).
     #[serde(default = "yes")]
     pub auto_update: bool,
-    /// How many digits the PIN has, 0 without one.
     #[serde(default)]
     pub pin: usize,
-    /// How many cars Unlink all cars unlinked.
+    #[serde(default)]
+    pub offer_pin: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlinked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +167,7 @@ fn status() -> Status {
         own_sid: winsvc::runs_with_own_sid(),
         auto_update: crate::update::automatic(),
         pin: crate::pin::length(),
+        offer_pin: crate::pin::offering(),
         unlinked: None,
         playing: session::playing(),
         update: crate::update::pending(),
@@ -190,14 +190,20 @@ fn part(state: &str) -> Part {
 
 const LOGS_TO_WINDOW: u64 = 512 * 1024;
 
-/// One link code per few seconds, however often the window asks.
 const CODE_EVERY: Duration = Duration::from_secs(5);
-/// Longest an answer may take, a link code from the server included.
 const ANSWER_WITHIN: Duration = Duration::from_secs(15);
 
+static LAST_CODE: tokio::sync::Mutex<Option<(Instant, Result<String, String>)>> = tokio::sync::Mutex::const_new(None);
+
+/// A held lock means a code still on its way, which has let nobody in.
+fn forget_code() {
+    if let Ok(mut last) = LAST_CODE.try_lock() {
+        *last = None;
+    }
+}
+
 async fn code<F: Future<Output = Result<String>>>(fetch: impl FnOnce() -> F) -> Result<String, String> {
-    static LAST: tokio::sync::Mutex<Option<(Instant, Result<String, String>)>> = tokio::sync::Mutex::const_new(None);
-    let mut last = LAST.lock().await;
+    let mut last = LAST_CODE.lock().await;
     if let Some((at, code)) = last.as_ref()
         && at.elapsed() < CODE_EVERY
     {
@@ -211,14 +217,13 @@ async fn code<F: Future<Output = Result<String>>>(fetch: impl FnOnce() -> F) -> 
     code
 }
 
-/// A probe's line as it writes them: fixed words and numbers, so never an address, and one line.
 pub fn plain(found: &str) -> bool {
     found.starts_with("app=") && found.len() <= 960 && found.chars().all(|c| c.is_ascii_alphanumeric() || " =,.-".contains(c))
 }
 
-async fn answer(line: &str) -> Status {
-    let (ask, car, found, pin) = match serde_json::from_str::<Request>(line) {
-        Ok(request) => (request.ask, request.car, request.found, request.pin),
+pub async fn answer(line: &str) -> Status {
+    let Request { ask, car, found, pin, old } = match serde_json::from_str::<Request>(line) {
+        Ok(request) => request,
         Err(err) => return Status { error: Some(format!("unreadable question: {err}")), ..status() },
     };
     match ask {
@@ -238,13 +243,16 @@ async fn answer(line: &str) -> Status {
         }
         Ask::Status => {}
         Ask::Games => return Status { games: Some(crate::games::kept().unwrap_or_default()), ..status() },
-        Ask::InstallUpdate => crate::update::install_waiting(),
+        Ask::InstallUpdate => crate::update::install(),
         Ask::Logs => return Status { logs: Some(agent::recent_logs(LOGS_TO_WINDOW)), ..status() },
         Ask::UpdatesOn | Ask::UpdatesOff => crate::update::set_automatic(ask == Ask::UpdatesOn),
         Ask::UnlinkAll => {
             info!("asked from this PC's Gigaplay window: unlink all cars");
             return match agent::unlink_all().await {
-                Ok(cars) => Status { unlinked: Some(cars), ..status() },
+                Ok(cars) => {
+                    forget_code();
+                    Status { unlinked: Some(cars), ..status() }
+                }
                 Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
             };
         }
@@ -257,24 +265,42 @@ async fn answer(line: &str) -> Status {
         Ask::Unlink => {
             info!("asked from this PC's Gigaplay window: unlink a car");
             return match agent::unlink(car.as_deref().unwrap_or_default()).await {
-                Ok(cars) => Status { unlinked: cars, ..status() },
+                Ok(cars) => {
+                    forget_code();
+                    Status { unlinked: cars, ..status() }
+                }
                 Err(err) => Status { error: Some(format!("{err:#}")), ..status() },
             };
         }
         Ask::AwakeOn | Ask::AwakeOff => crate::awake::set(ask == Ask::AwakeOn),
         Ask::Pin | Ask::NoPin => {
-            let kept = if ask == Ask::Pin { crate::pin::set(pin.as_deref().unwrap_or_default()) } else { crate::pin::clear() };
+            let on = ask == Ask::Pin;
+            let kept = if on { crate::pin::set(pin.as_deref().unwrap_or_default(), old.as_deref()) } else { crate::pin::clear(old.as_deref()) };
             if let Err(err) = kept {
+                info!(on, "the PIN stays as it was: {err:#}");
                 return Status { error: Some(format!("{err:#}")), ..status() };
             }
-            info!(on = ask == Ask::Pin, "the PIN changed on this PC");
+            info!(on, "the PIN changed on this PC");
             agent::tell_server(&agent::pin_message());
+            if on {
+                session::lock_out();
+            }
+        }
+        Ask::PinOffered => crate::pin::offer(false),
+        Ask::PinForgotten => {
+            if crate::pin::forgotten() {
+                info!("an administrator took the forgotten PIN off");
+                agent::tell_server(&agent::pin_message());
+            }
         }
         Ask::End | Ask::Off | Ask::On => {
             info!(?ask, "asked from this PC's Gigaplay window");
             if ask != Ask::End {
                 session::set_off(ask == Ask::Off);
                 crate::awake::apply();
+            }
+            if ask == Ask::Off {
+                crate::demand::rest();
             }
             if ask == Ask::End || (ask == Ask::Off && session::phase().0 != Stream::None) {
                 match State::load() {
@@ -287,9 +313,7 @@ async fn answer(line: &str) -> Status {
     status()
 }
 
-/// SYSTEM, Administrators and this service (LocalService until it runs with its own SID):
-/// everything. Whoever is signed in here: asking (read and write). Nobody over the network
-/// (`reject_remote_clients`).
+/// SYSTEM, Administrators and this service: everything. Whoever is signed in here: read and write.
 fn who() -> &'static str {
     static WHO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     WHO.get_or_init(|| {
@@ -313,7 +337,6 @@ pub fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
 
 pub async fn serve(mut stop: watch::Receiver<bool>) {
     let mut warned = false;
-    // The first instance must be ours: nobody else may answer under this name.
     let mut waiting = loop {
         match create(PIPE, true) {
             Ok(pipe) => break pipe,
@@ -332,7 +355,7 @@ pub async fn serve(mut stop: watch::Receiver<bool>) {
     loop {
         tokio::select! {
             connected = waiting.connect() => {
-                // The next instance exists before this one is answered, so the name never goes away.
+                // Made before this one is answered, or the pipe's name would be free for a moment.
                 let next = match create(PIPE, false) {
                     Ok(next) => next,
                     Err(err) => {
@@ -365,22 +388,24 @@ async fn reply(pipe: NamedPipeServer) -> Result<()> {
     Ok(())
 }
 
-/// Blocks for as long as the service takes, so never on the window's own thread. An error
-/// means the service isn't running.
 pub fn ask(ask: Ask) -> Result<Status> {
-    send(Request { ask, car: None, found: None, pin: None })
+    send(Request::new(ask))
 }
 
 pub fn unlink(car: &str) -> Result<Status> {
-    send(Request { ask: Ask::Unlink, car: Some(car.to_string()), found: None, pin: None })
+    send(Request { car: Some(car.to_string()), ..Request::new(Ask::Unlink) })
 }
 
-pub fn set_pin(pin: &str) -> Result<Status> {
-    send(Request { ask: Ask::Pin, car: None, found: None, pin: Some(pin.to_string()) })
+pub fn set_pin(pin: String, old: Option<String>) -> Result<Status> {
+    send(Request { pin: Some(pin), old, ..Request::new(Ask::Pin) })
+}
+
+pub fn clear_pin(old: String) -> Result<Status> {
+    send(Request { old: Some(old), ..Request::new(Ask::NoPin) })
 }
 
 pub fn measured(found: &str) -> Result<()> {
-    match send(Request { ask: Ask::Measured, car: None, found: Some(found.to_string()), pin: None })?.error {
+    match send(Request { found: Some(found.to_string()), ..Request::new(Ask::Measured) })?.error {
         Some(err) => bail!(err),
         None => Ok(()),
     }
@@ -391,7 +416,7 @@ fn send(request: Request) -> Result<Status> {
     let mut pipe = loop {
         match std::fs::OpenOptions::new().read(true).write(true).open(PIPE) {
             Ok(pipe) => break pipe,
-            // ERROR_PIPE_BUSY: every instance is answering someone else.
+            // ERROR_PIPE_BUSY
             Err(err) if err.raw_os_error() == Some(231) && Instant::now() < deadline => std::thread::sleep(Duration::from_millis(30)),
             Err(err) => return Err(err).context("Gigaplay's service isn't answering"),
         }
@@ -404,12 +429,8 @@ fn send(request: Request) -> Result<Status> {
     serde_json::from_str(line.trim()).context("unreadable answer from Gigaplay's service")
 }
 
-/// The service answered, or ran out of time, without one: the server was slow or said no.
 const NO_CODE: &str = "Couldn’t get a code. Check this PC’s internet, then try again.";
 
-/// This PC's link code, from the service, within about 20 seconds. A service whose pipe isn't
-/// there yet may still be starting, as just after setup, so it is given 5 seconds before it counts
-/// as not running; one that doesn't know the question is an earlier version.
 pub fn link_code() -> Result<String> {
     let no_pipe = |err: &anyhow::Error| err.root_cause().downcast_ref::<std::io::Error>().is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound);
     let mut tries = 0;
@@ -451,6 +472,8 @@ mod tests {
         assert_eq!(runtime.block_on(code(|| async { Ok("482913".to_string()) })), Ok("482913".to_string()));
         let again = runtime.block_on(code(|| async { anyhow::bail!("asked twice") }));
         assert_eq!(again, Ok("482913".to_string()), "the last answer, not a second request");
+        forget_code();
+        assert_eq!(runtime.block_on(code(|| async { Ok("771204".to_string()) })), Ok("771204".to_string()), "a new one after an unlink");
     }
 
     #[test]
@@ -462,13 +485,10 @@ mod tests {
 
     #[test]
     fn questions_and_answers_are_one_line_each() {
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::End, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"end"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOn, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"awake_on"}"#);
-        assert_eq!(serde_json::to_string(&Request { ask: Ask::AwakeOff, car: None, found: None, pin: None }).unwrap(), r#"{"ask":"awake_off"}"#);
-        assert_eq!(
-            serde_json::to_string(&Request { ask: Ask::Unlink, car: Some("0d52".into()), found: None, pin: None }).unwrap(),
-            r#"{"ask":"unlink","car":"0d52"}"#
-        );
+        assert_eq!(serde_json::to_string(&Request::new(Ask::End)).unwrap(), r#"{"ask":"end"}"#);
+        assert_eq!(serde_json::to_string(&Request::new(Ask::AwakeOn)).unwrap(), r#"{"ask":"awake_on"}"#);
+        assert_eq!(serde_json::to_string(&Request::new(Ask::AwakeOff)).unwrap(), r#"{"ask":"awake_off"}"#);
+        assert_eq!(serde_json::to_string(&Request { car: Some("0d52".into()), ..Request::new(Ask::Unlink) }).unwrap(), r#"{"ask":"unlink","car":"0d52"}"#);
         let cars = Status {
             cars: Some(vec![Car { id: "a1".into(), label: None, linked: None, used: Some("2026-12-14T00:00:00.000Z".into()) }]),
             ..Default::default()
@@ -482,6 +502,7 @@ mod tests {
 
     #[test]
     fn a_question_from_a_newer_window_gets_the_status_and_why() {
+        let _alone = crate::state::alone();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let s = runtime.block_on(answer(r#"{"ask":"dance"}"#));
         assert!(s.error.is_some_and(|e| e.contains("unreadable question")) && s.code.is_none());
@@ -493,8 +514,8 @@ mod tests {
     }
 
     #[test]
-    fn only_a_probes_plain_words_reach_the_log() {
-        let found = "app=peacock pipe=on looks=12 failed=0 size=1280x720 length=element,bar decoder=VpxVideoDecoder error=PipelineStatus.-3";
+    fn only_a_pages_plain_words_reach_the_log() {
+        let found = "app=peacock page=on watched=1 filled=1 rungs=back.history.1,pause.video.2,seek.none.1";
         assert!(plain(found));
         assert!(plain("app=netflix pipe=off why=start"));
         for not in ["peacock pipe=on", "app=x url=https://www.peacocktv.com/watch", "app=x\nERROR forged", "app=x title=Mr. Robot: S1", "app=x path=C:\\Users"]
@@ -503,9 +524,9 @@ mod tests {
         }
         let longest = format!("app={}", "a".repeat(956));
         assert!(plain(&longest) && !plain(&format!("{longest}a")));
-        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(longest), pin: None }).unwrap();
+        let request = serde_json::to_string(&Request { found: Some(longest), ..Request::new(Ask::Measured) }).unwrap();
         assert!(request.len() < 1024, "within the 1024 bytes the service reads of a question");
-        let request = serde_json::to_string(&Request { ask: Ask::Measured, car: None, found: Some(found.into()), pin: None }).unwrap();
+        let request = serde_json::to_string(&Request { found: Some(found.into()), ..Request::new(Ask::Measured) }).unwrap();
         assert_eq!(request, format!(r#"{{"ask":"measured","found":"{found}"}}"#));
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         assert!(runtime.block_on(answer(&request)).error.is_none());

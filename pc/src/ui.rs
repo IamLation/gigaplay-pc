@@ -14,7 +14,6 @@ pub const TITLE: &str = "Gigaplay";
 const APP: window::Shape = window::Shape { title: TITLE, size: (960, 640), min: (640, 480), resizable: true };
 const SETUP: window::Shape = window::Shape { title: "Gigaplay for PC", size: (560, 600), min: (560, 600), resizable: false };
 
-/// Unlink all cars, from the tray: asked first, then said what happened.
 fn unlink_all_cars() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO, MessageBoxW};
     let title = win::wide("Gigaplay for PC");
@@ -227,7 +226,6 @@ fn start_job(mode: Mode, progress: &Progress) {
     });
 }
 
-/// Without WebView2 the same job runs with message boxes: installing never depends on the window.
 pub fn run_or_plain(mode: Mode) -> Result<()> {
     let Err(err) = flow(mode) else { return Ok(()) };
     tracing::warn!("{err:#}; plain mode");
@@ -365,7 +363,6 @@ fn open(url: &str) {
     }
 }
 
-/// The logs folder is the service's; the newest log is copied where the person can read it.
 fn open_logs() {
     let said = (|| -> Result<Value> {
         let status = local::ask(Ask::Logs)?;
@@ -405,8 +402,12 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
             }
             bridge::cars(local::ask(Ask::Cars))
         }),
-        FromPage::Pin { pin } => answer(move || pinned(local::set_pin(&pin))),
-        FromPage::NoPin => answer(|| pinned(local::ask(Ask::NoPin))),
+        FromPage::Pin { pin, old } => answer(move || pinned(local::set_pin(pin, old))),
+        FromPage::NoPin { old } => answer(move || pinned(local::clear_pin(old))),
+        FromPage::PinOffered => link.ask(Ask::PinOffered),
+        FromPage::ForgotPin => {
+            std::thread::spawn(|| crate::install::relaunch_elevated(&["forget-pin".to_string()]));
+        }
         FromPage::Games => answer(|| match local::ask(Ask::Games) {
             Ok(status) if bridge::too_old(&status) => {
                 json!({ "kind": "games", "error": "Gigaplay’s service is still the earlier version. Try again in a minute, or restart the PC." })
@@ -435,10 +436,6 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
                 json!({ "kind": "settings", "start_with_windows": crate::app::starts_with_windows(), "error": set.err().map(|err| format!("{err:#}")) }),
             );
         }
-        FromPage::CheckUpdates => answer(|| match local::ask(Ask::Status) {
-            Ok(status) => json!({ "kind": "checked", "online": status.online, "update": status.update, "auto_update": status.auto_update }),
-            Err(_) => json!({ "kind": "checked", "error": "Gigaplay’s service isn’t running. Repair starts it again." }),
-        }),
         FromPage::OpenLogs => {
             std::thread::spawn(open_logs);
         }
@@ -489,7 +486,6 @@ fn run_tray(open: Option<bool>) -> Result<()> {
     }
 }
 
-/// A second click while the window starts isn't a second window.
 static OPENED_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 
 fn open_window(code: bool) {

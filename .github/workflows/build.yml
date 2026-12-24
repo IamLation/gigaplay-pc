@@ -121,6 +121,20 @@ jobs:
         shell: pwsh
         run: ./checks/close-games.ps1 -Exe (Join-Path $PWD 'checks/gigaplay-pc.exe')
 
+      - name: The service starts and stays up
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'checks\gigaplay-pc.exe'
+          New-Service -Name GigaplayPC -BinaryPathName "`"$exe`" service" | Out-Null
+          Start-Service GigaplayPC
+          Start-Sleep -Seconds 20
+          $status = (Get-Service GigaplayPC).Status
+          $log = Get-ChildItem "$env:ProgramFiles\Gigaplay\logs" -Filter 'gigaplay-pc*' | Sort-Object LastWriteTime | Select-Object -Last 1 | Get-Content
+          $log
+          if ($status -ne 'Running') { throw "the service is $status 20 s after its start" }
+          if (-not ($log -match 'Gigaplay for PC started')) { throw 'the service never logged that it started' }
+          Stop-Service GigaplayPC
+
   release:
     name: Release
     needs: [pc, windows]

@@ -109,8 +109,6 @@ fn is_target(p: &Proc, own: &[PathBuf], roots: &[PathBuf], since: Option<u64>) -
     if own.iter().any(|f| under(&p.path, f)) {
         return true;
     }
-    // Started since the car started the app (a second for the clock's granularity); with no
-    // note of when, everything in the game folders.
     roots.iter().any(|f| under(&p.path, f)) && since.is_none_or(|s| p.created + 1000 >= s)
 }
 
@@ -120,8 +118,7 @@ fn processes() -> Vec<Proc> {
         System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
     };
 
-    // QueryFullProcessImageName still answers for games behind anti-cheat; reading their
-    // modules doesn't.
+    // Anti-cheat blocks reading a game's modules, but not QueryFullProcessImageName.
     win::processes()
         .into_iter()
         .filter(|&(pid, _)| pid > 4)
@@ -156,7 +153,7 @@ fn close(targets: &[&Proc]) {
         UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
     };
 
-    // Handles first, so a finished process's id can't be reused under us.
+    // Opened first: Windows can't reuse an ended process's id while a handle to it is open.
     let handles: Vec<(u32, HANDLE)> = targets
         .iter()
         .filter_map(|p| {

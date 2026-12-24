@@ -42,6 +42,8 @@
     rows,
     awake: true,
     auto_update: true,
+    pin: 0,
+    offer_pin: false,
     online: true,
     stream: 'none',
     playing: null,
@@ -79,6 +81,10 @@
       rows: [{ name: 'Gigaplay’s server', value: 'Connecting', tone: 'busy' }, rows[1], rows[2]],
     }),
     update: Object.assign({}, ready, { auto_update: false, update: '0.2.49' }),
+    offer: Object.assign({}, ready, { pin: 0, offer_pin: true }),
+    offerplaying: Object.assign({}, ready, playing, { playing: 'Netflix', pin: 0, offer_pin: true }),
+    pin: Object.assign({}, ready, { pin: 4 }),
+    pinplaying: Object.assign({}, ready, playing, { playing: 'Netflix', pin: 4 }),
   };
   const titles = ['Ember Road', 'Low Orbit', 'Night Market', 'Tidewater', 'Signal Lost', 'Paper Kingdom', 'Glass Canyon', 'Iron Meadow', 'Last Light Racing', 'Northbound'];
   const games = [{ app: 'Steam Big Picture', name: 'Steam', art: null, kind: 'steam' }].concat(
@@ -154,6 +160,14 @@
           cars = [];
           reply({ kind: 'unlinked', ok: true, text: '4 cars unlinked. Each needs a new code to connect again.' }, 300);
           break;
+        case 'pin':
+        case 'no_pin':
+          if (m.old && m.old !== '2468') reply({ kind: 'pin', error: 'That PIN isn’t right. 4 tries left.' }, 300);
+          else reply({ kind: 'pin', ok: true, pin: m.pin ? m.pin.length : 0 }, 300);
+          break;
+        case 'forgot_pin':
+          reply(Object.assign({}, ready, { pin: 0 }), 1500);
+          break;
         case 'code':
           reply({ kind: 'code', code: '7HQ4-M2XD' });
           break;
@@ -162,9 +176,6 @@
           break;
         case 'copy':
           reply({ kind: 'copied', ok: true });
-          break;
-        case 'check_updates':
-          reply({ kind: 'checked', online: true, update: null, auto_update: true }, 400);
           break;
       }
     },

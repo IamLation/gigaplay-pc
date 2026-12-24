@@ -89,7 +89,6 @@ fn rows(s: &Status) -> Vec<Row> {
     ]
 }
 
-/// A view's tone, sign, title, text, main key, switch and tip.
 type Words = (Tone, Sign, &'static str, String, Option<(Act, &'static str)>, Option<(Ask, &'static str)>, &'static str);
 
 pub const STOPPED: &str = "Its background service has stopped, so your car can’t reach this PC. Repair starts it again.";
@@ -224,8 +223,7 @@ impl Link {
                 crate::tray::show_awake(matches!(&now, Seen::Answer(s) if s.awake));
                 crate::tray::show_updates(!matches!(&now, Seen::Answer(s) if !s.auto_update));
                 if let Seen::Answer(s) = &now {
-                    // Updated on disk: restart as the new program once closed. Only if the file changed, or a
-                    // service of another version would restart it for ever.
+                    // Without the `on_disk` check, a service of another version would restart it for ever.
                     if !open && !s.v.is_empty() && s.v != crate::VERSION && on_disk() != born_as {
                         restart();
                     }
@@ -289,9 +287,8 @@ pub fn run_command(exe: &std::path::Path) -> String {
     format!("\"{}\" app --tray", exe.display())
 }
 
-/// Windows' own Startup switch: an odd first byte means turned off.
+/// An odd first byte means turned off.
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-/// The installer's Run entry is every account's, so an account's "off" is kept here and read at sign-in.
 pub const CHOICE_KEY: &str = r"Software\Gigaplay";
 const CHOICE_NAME: &str = "StartWithWindows";
 
@@ -339,9 +336,6 @@ pub fn set_start_with_windows(on: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// For a PC that got the icon as an update: added for whoever opens the window, unless
-/// an entry exists. Windows' own Startup switch turns an entry off without removing it,
-/// so this never argues with that choice. Only for the installed program.
 pub fn start_at_sign_in() {
     if !sign_in_wanted() {
         return;

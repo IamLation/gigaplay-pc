@@ -15,7 +15,6 @@ use crate::{acl, state, ui::Progress, win, winsvc};
 pub const EXE: &str = "gigaplay-pc.exe";
 const UNINSTALL_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Gigaplay";
 const SHORTCUT: &str = "Gigaplay.lnk";
-/// The license and notices of this very build: an update brings its own.
 const NOTICES: [(&str, &str); 2] = [("LICENSE.txt", include_str!("../../LICENSE")), ("THIRD-PARTY.txt", include_str!("../../installer/THIRD-PARTY.txt"))];
 
 #[cfg(feature = "bundle")]
@@ -29,12 +28,10 @@ pub fn install_dir() -> PathBuf {
     win::program_files().join("Gigaplay")
 }
 
-/// Beside the program, where only administrators and the service may write.
 pub fn logs_dir() -> PathBuf {
     install_dir().join("logs")
 }
 
-/// Beside the installed program, when they differ from this build's.
 pub fn write_notices() -> Result<()> {
     let dir = install_dir();
     if !dir.join(EXE).exists() {
@@ -66,8 +63,6 @@ pub fn as_admin(args: &[String], mode: crate::ui::Mode) -> Result<()> {
     Ok(())
 }
 
-/// The setups the installer carries. The service may change them as it may the program, so
-/// `driver` checks a setup's hash before running it.
 pub fn setup_dir() -> PathBuf {
     install_dir().join("setup")
 }
@@ -86,8 +81,6 @@ fn wait(cmd: &mut Command) -> Result<i32> {
     Ok(status.code().unwrap_or(-1))
 }
 
-/// Windows Installer does one installation at a time and answers this while another runs.
-/// Waiting helps where a restart doesn't: some setups come back after every restart.
 #[cfg(any(feature = "bundle", test))]
 const INSTALLER_BUSY: i32 = 1618;
 #[cfg(feature = "bundle")]
@@ -113,7 +106,6 @@ fn when_installer_is_free(mut run: impl FnMut() -> Result<i32>, tries: u32, gap:
 
 #[cfg(feature = "bundle")]
 fn controller_driver() -> Result<()> {
-    // Running, not just installed: a driver's file can outlive the driver.
     let before = crate::driver::service();
     if before == "running" {
         return Ok(());
@@ -121,7 +113,7 @@ fn controller_driver() -> Result<()> {
     info!(service = %before, "installing the controller driver");
     let setup = unpack(crate::driver::SETUP, payload::VIGEM)?;
     let mut code = when_installer_is_free(|| crate::driver::run_quietly(&setup), BUSY_TRIES, BUSY_GAP)?;
-    // 3010: done, once Windows restarts.
+    // 3010: done once Windows restarts.
     if code != 0 && code != 3010 {
         warn!(code, "the controller driver's quiet install didn't work; opening its installer");
         code = wait(&mut Command::new(&setup))?;
@@ -133,7 +125,6 @@ fn controller_driver() -> Result<()> {
     Ok(())
 }
 
-/// In the data folder when we installed Sunshine: a second try still sets it up as ours.
 pub const SUNSHINE_OURS: &str = "sunshine-installed-by-gigaplay";
 
 #[cfg(feature = "bundle")]
@@ -163,15 +154,12 @@ fn streaming_engine() -> Result<bool> {
 #[cfg(feature = "bundle")]
 fn write_program(path: &Path) -> Result<()> {
     crate::tray::close_other();
-    // The window by the clock runs from this file, and the service may still be letting go of it.
     for attempt in 0..20 {
         match fs::write(path, payload::PROGRAM) {
             Ok(()) => return Ok(()),
             Err(err) if attempt < 19 => {
                 warn!("{} is busy: {err}", path.display());
                 if attempt == 5 {
-                    // Another account's window: a running program can be moved aside, and the service
-                    // removes it later.
                     let _ = fs::rename(path, path.with_file_name("gigaplay-pc.old.setup.exe"));
                 }
                 std::thread::sleep(std::time::Duration::from_millis(500));
@@ -204,8 +192,7 @@ fn register(dir: &Path, exe: &Path) -> Result<()> {
     win::reg_set_text(HKEY_LOCAL_MACHINE, crate::app::RUN_KEY, crate::app::RUN_NAME, &crate::app::run_command(exe))
 }
 
-/// The window by the clock, as the person: anything the installer starts runs as
-/// administrator, so Explorer opens the Start menu's entry.
+/// Through Explorer: anything started from here runs as administrator.
 pub fn open_app() {
     let _ = Command::new("explorer.exe").arg(win::start_menu().join(SHORTCUT)).spawn();
 }
@@ -279,11 +266,6 @@ pub fn run(progress: &Progress) -> Result<Option<String>> {
     Ok(Some(code))
 }
 
-/// Deletes a folder and what is in it without following a link: a link at `dir` or inside goes as
-/// the link itself. A file still in use (this program, a tray in another account), in the folder or
-/// a folder inside it, is renamed to a name nothing reuses and deleted when Windows next starts,
-/// so a reinstall before then keeps its own files. Each folder holding one is deleted then too,
-/// after it.
 fn remove_folder(dir: &Path) {
     if fs::remove_dir_all(dir).is_ok() || fs::symlink_metadata(dir).is_err() {
         return;
@@ -339,7 +321,6 @@ pub fn uninstall(progress: &Progress) -> Result<()> {
     let _ = fs::remove_file(win::start_menu().join(SHORTCUT));
     win::reg_delete_key(HKEY_LOCAL_MACHINE, UNINSTALL_KEY);
     win::reg_delete_value(HKEY_LOCAL_MACHINE, crate::app::RUN_KEY, crate::app::RUN_NAME);
-    // And this account's own entry (`app::start_at_sign_in`).
     win::reg_delete_value(HKEY_CURRENT_USER, crate::app::RUN_KEY, crate::app::RUN_NAME);
     win::reg_delete_key(HKEY_CURRENT_USER, crate::app::CHOICE_KEY);
     state::remove_old_data_dir();

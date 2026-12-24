@@ -1,18 +1,4 @@
-// The app's page as our player sees it (crate::page), in a world of the page's own that its scripts
-// can't see: it shares the page's elements, not its scripts' objects. Called with a verb and its
-// argument, both ours; what it keeps between calls lives on its own global and goes with the page.
-//   state          the film (the largest video playing with sound: a muted, small or short one is
-//                  a preview), its position and length, its state, height, title, picture and
-//                  captions; how many videos the page has; the kind of text field that has the
-//                  focus and how many times one took it
-//   stage(on)      the film over everything, edge to edge, the page hidden around it; its captions
-//                  kept (adapted from TesFlix, lib/netflix.js STAGE_ON, by its author's permission)
-//   lift(px)       the captions held above our controls, px at the window's foot (0: back down)
-//   play, pause, seek(s), skip(by)   on the film itself (null: no film)
-//   cc(id)         those captions shown, the service's own ('own') or a text track, or none (null);
-//                  the others hidden, never disabled, so a player reading them goes on
-//   leave(how)     'history': back, if the address changed as the film started; 'netflix' and
-//                  'browse': Netflix's way out; 'close': the middle of its player's back or close key
+// stage() is adapted from TesFlix (lib/netflix.js STAGE_ON), by its author's permission.
 (verb, arg) => {
   const g = (globalThis.gigaplay ??= { n: 0, ids: new WeakMap(), addr: '', at: 0, foot: 0, lift: 0, field: null, fields: 0 });
   const PREVIEW = '.tst-video-overlay-player-html5, [data-gsp-shortform-player] video, video.marqueeVideo, #ad-video-player';
@@ -64,7 +50,6 @@
     return shown[0] || null;
   };
 
-  // Each film gets a number of its own: another element, or another source in the same one.
   const record = (v) => {
     let r = g.ids.get(v);
     if (!r || r.src !== v.currentSrc) {
@@ -74,8 +59,7 @@
     return r;
   };
 
-  // Its length: its own, else its seekable range (not one only its buffer reaches), else its player's
-  // slider; a length once found is kept for the film. Live: no end.
+  // A seekable range that ends with the buffer isn't the film's length.
   const length = (v, r) => {
     let base = 0;
     let dur = v.duration > 0 && v.duration < 86400 ? v.duration : null;
@@ -186,7 +170,6 @@
     html.setAttribute('data-gp-stage', '');
     return covers(v);
   };
-  // 0 nothing staged, 1 staged without filling the window, 2 filling it.
   const staged = (v) => {
     if (!html.hasAttribute('data-gp-stage')) return 0;
     if (!v.hasAttribute('data-gp-film') || !document.getElementById('gigaplay-stage')) return 0;
@@ -194,8 +177,6 @@
     return covers(v) ? 2 : 1;
   };
 
-  // How far the captions' words must rise to clear our controls: their lowest line, as it would sit
-  // without our lift, against the foot; never lowered while the controls show.
   const lift = () => {
     if (!g.foot) g.lift = 0;
     else {
@@ -212,8 +193,6 @@
     return g.lift;
   };
 
-  // The text field with the focus, through open shadow roots and frames of this site: its kind,
-  // never its words. A field taking the focus again counts as a new one.
   const typing = () => {
     let el = document.activeElement;
     for (let i = 0; el && i < 8; i++) {
@@ -241,10 +220,6 @@
 
   const tracks = (v) =>
     [...v.textTracks].flatMap((t, i) => (/^(subtitles|captions)$/.test(t.kind) && (t.label || t.language) ? [['t' + i, t]] : []));
-  // The captions the service draws itself, in its own box, are a track of their own ('own'),
-  // there once its box has shown words for this film; shown unless the car turned them off, which
-  // hides the box while the film is ours. Never two at once: while its own show, none of the
-  // video's text tracks does.
   const captions = (v, r) => {
     if ([...document.querySelectorAll(CAPTIONS)].some((el) => clip(el.textContent))) r.own = true;
     const list = tracks(v);
@@ -264,7 +239,6 @@
     if (html.hasAttribute('data-gp-stage')) keepCaptions();
     return true;
   };
-  // Media Session's largest picture, as the page gives it.
   const artwork = () => {
     const meta = navigator.mediaSession && navigator.mediaSession.metadata;
     const size = (a) => Math.max(0, ...String(a.sizes || '').split(/\s+/).map((s) => s.split('x').reduce((w, h) => w * h) || 0));
@@ -316,8 +290,7 @@
     const { base, dur } = length(v, r);
     const was = !v.paused;
     v.currentTime = base + Math.max(0, dur ? Math.min(to, dur - 1) : to);
-    // A big seek can leave the video with only its metadata, which a play loads again (Firefox's
-    // Prime Video wrapper).
+    // A big seek can leave only the metadata loaded; play() loads the rest.
     if (v.readyState < 2) v.play().then(() => was || v.pause(), () => {});
     return true;
   };
@@ -333,7 +306,7 @@
   };
 
   const v = verb === 'state' || verb === 'stage' || verb === 'lift' || verb === 'leave' ? null : film();
-  if (!v && ['play', 'pause', 'seek', 'skip', 'cc'].includes(verb)) return null;
+  if (!v && ['play', 'pause', 'seek', 'cc'].includes(verb)) return null;
   switch (verb) {
     case 'state':
       return state();
@@ -343,14 +316,12 @@
       g.foot = arg > 0 ? arg / devicePixelRatio : 0;
       return lift();
     case 'play':
-      // (a film waiting for its data plays only once it comes: half a second is enough to tell)
+      // play() resolves only once the film has data.
       return Promise.race([v.play().then(() => true, () => false), new Promise((done) => setTimeout(() => done(!v.paused), 500))]);
     case 'pause':
       return (v.pause(), v.paused);
     case 'seek':
       return seek(v, arg);
-    case 'skip':
-      return seek(v, v.currentTime - length(v, record(v)).base + arg);
     case 'cc':
       return cc(v, arg);
     case 'leave': {

@@ -1,6 +1,3 @@
-//! Chrome DevTools over the two pipes Chrome reads and writes with `--remote-debugging-pipe`: one
-//! JSON message per call, each ending in a NUL byte. No port is opened.
-
 use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
@@ -18,7 +15,6 @@ pub struct Devtools<R, W> {
     next: u64,
 }
 
-/// A call to a `Live` Chrome gives up on its answer after this.
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
 #[derive(Deserialize)]
@@ -43,8 +39,6 @@ impl<R: Read, W: Write> Devtools<R, W> {
         Self { from: BufReader::new(from), to, next: 1 }
     }
 
-    /// Sends `method` (to a page's `session`, or to the browser) and reads its answer, skipping
-    /// events. Only what `T` names is read out of it.
     pub fn call<T: DeserializeOwned>(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<T> {
         let id = self.next;
         self.next += 1;
@@ -83,9 +77,7 @@ fn answer<T>(reply: Reply<T>, method: &str) -> Result<T> {
     }
 }
 
-/// DevTools for as long as Chrome runs. What Chrome says is read on a thread of its own, to the
-/// end even once nobody listens, so Chrome never waits on us; events wait in order until asked
-/// for. A call gives up after `ANSWER_WITHIN` (a page that hangs), and its late answer is dropped.
+/// Chrome is read to the end even when nobody listens, or it would block on a full pipe.
 pub struct Live<W> {
     to: W,
     from: Receiver<Value>,
@@ -132,8 +124,6 @@ impl<W: Write> Live<W> {
         }
     }
 
-    /// The next event, waiting at most `within`: None when none came, an error once Chrome has
-    /// closed DevTools and every event is read.
     pub fn event(&mut self, within: Duration) -> Result<Option<Value>> {
         if let Some(event) = self.events.pop_front() {
             return Ok(Some(event));

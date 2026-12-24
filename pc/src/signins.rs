@@ -1,10 +1,3 @@
-//! Whether each of the car's apps is signed in, in Gigaplay's own Chrome profile. Chrome itself,
-//! with no window, lists the profile's cookies over DevTools; only their names, domains and expiry
-//! are read, never a value. A service is signed in while one of its sign-in cookies is there.
-//! Signing out deletes the cookies on its domains and clears its sites' storage. Chrome opens a
-//! profile once, so while a car streams from it or it is open at the desk, states stay as last
-//! known.
-
 use std::{
     io::{Read, Write},
     sync::Mutex,
@@ -17,10 +10,7 @@ use serde_json::{Value, json};
 
 use crate::devtools::Devtools;
 
-/// One of the car's apps (`bridge::CATALOG`): the domains its sign-in lives on, and the cookies
-/// there that only a signed-in browser has. With none known, its sign-in can't be told from
-/// outside (`State::Hidden`): Netflix gives its ID cookies to visitors too, and Disney+ keeps its
-/// sign-in in the page's storage.
+/// No `markers` where visitors get the same cookies (Netflix) or no cookie tells (Disney+).
 pub struct Service {
     pub id: &'static str,
     pub domains: &'static [&'static str],
@@ -42,7 +32,6 @@ pub const SERVICES: [Service; 12] = [
     Service { id: "spotify", domains: &["spotify.com"], markers: &["sp_dc"] },
 ];
 
-/// A check again only after this, however often the page asks.
 const AGAIN: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -51,14 +40,11 @@ pub enum State {
     In,
     Out,
     Checking,
-    /// No check has answered.
     Unknown,
-    /// Its sign-in can't be told from outside: nothing to check.
     Hidden,
 }
 
-/// What is read of a cookie: never its value. `expires`: seconds since 1970, null for one that
-/// never does; `size`: its name's and value's length together, so an emptied one shows.
+/// `size` is the name's and the value's length together.
 #[derive(Deserialize, Debug, Clone)]
 pub struct Cookie {
     pub name: String,
@@ -87,7 +73,6 @@ fn theirs<'a>(service: &'a Service, cookies: &'a [Cookie]) -> impl Iterator<Item
     cookies.iter().filter(|cookie| service.domains.iter().any(|domain| on(domain, cookie)))
 }
 
-/// `now`: seconds since 1970, as cookies' expiry.
 pub fn state(service: &Service, cookies: &[Cookie], now: f64) -> State {
     if service.markers.is_empty() {
         return State::Hidden;
@@ -100,8 +85,6 @@ pub fn state(service: &Service, cookies: &[Cookie], now: f64) -> State {
     if signed_in { State::In } else { State::Out }
 }
 
-/// Every site a service's sign-in may keep storage on: its address in the car, its domains, and
-/// each host its cookies name.
 fn origins(service: &Service, cookies: &[&Cookie]) -> Vec<String> {
     let site = crate::bridge::site(service.id).and_then(|url| url.split('/').nth(2)).map(|host| format!("https://{host}"));
     let domains = service.domains.iter().flat_map(|domain| [format!("https://{domain}"), format!("https://www.{domain}")]);
@@ -128,8 +111,7 @@ fn cookies<R: Read, W: Write>(devtools: &mut Devtools<R, W>) -> Result<Vec<Cooki
     Ok(devtools.call::<Cookies>(None, "Storage.getCookies", json!({}))?.cookies)
 }
 
-/// Deletes each of the service's cookies (a page's Network.deleteCookies matches a cookie's own
-/// domain exactly, so `.domain` cookies go too), then clears its sites' storage.
+/// Network.deleteCookies matches a cookie's own domain exactly.
 fn leave<R: Read, W: Write>(devtools: &mut Devtools<R, W>, service: &Service) -> Result<()> {
     let all = cookies(devtools)?;
     let theirs: Vec<&Cookie> = theirs(service, &all).collect();
@@ -148,7 +130,6 @@ fn leave<R: Read, W: Write>(devtools: &mut Devtools<R, W>, service: &Service) ->
     Ok(())
 }
 
-/// The profile's cookies, after signing out of `leaving` first.
 fn look(leaving: Option<&Service>) -> Result<Vec<Cookie>> {
     let mut chrome = crate::chrome::headless(Duration::from_secs(if leaving.is_some() { 40 } else { 20 }))?;
     if let Some(service) = leaving {
@@ -171,7 +152,6 @@ struct Known {
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known { states: Vec::new(), at: None, working: false, leaving: Vec::new() });
-/// One Chrome on the profile at a time.
 static RUN: Mutex<()> = Mutex::new(());
 
 fn message(known: &Known) -> Value {
@@ -225,14 +205,12 @@ fn begin(now: bool) -> bool {
     due
 }
 
-/// The page asks (opening Apps, and on focus): what is known at once, and a check when the last is old.
 pub fn asked() {
     if begin(false) {
         start(None);
     }
 }
 
-/// After the desk's Chrome closes: a sign-in may have changed.
 pub fn check_now() {
     if begin(true) {
         start(None);
@@ -248,8 +226,6 @@ pub fn sign_out(app: &str) {
     start(Some(service));
 }
 
-/// `gigaplay-pc.exe sign-ins`: each service's state and the names of the cookies on its domains
-/// (never their values), in a text file the person can send.
 pub fn diagnose() -> Result<()> {
     let cookies = look(None)?;
     let file = std::path::PathBuf::from(std::env::var("LOCALAPPDATA")?).join(r"Gigaplay\Logs\sign-ins.txt");

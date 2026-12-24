@@ -1,6 +1,6 @@
 use std::{sync::OnceLock, time::Duration};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -27,6 +27,13 @@ pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(30)).build().expect("an HTTPS client")
     })
+}
+
+pub async fn within<T, E: Into<anyhow::Error>>(limit: Duration, asked: impl Future<Output = Result<T, E>>) -> Result<T> {
+    match tokio::time::timeout(limit, asked).await {
+        Ok(answer) => answer.map_err(Into::into),
+        Err(_) => bail!("no answer in {} s", limit.as_secs()),
+    }
 }
 
 async fn post<T: for<'de> Deserialize<'de>>(server: &str, path: &str, body: Value) -> Result<T> {

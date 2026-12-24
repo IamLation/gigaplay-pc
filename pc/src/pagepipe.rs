@@ -1,10 +1,3 @@
-//! The car's line to the page of an app it opened: `crate::page`, run by `open-app` beside the app's
-//! Chrome, connects to `\\.\pipe\GigaplayPage`, which this service makes first so nothing else
-//! answers under its name, and takes it only from the session at the PC's screen, where Sunshine
-//! starts apps. One JSON object a line each way: the car's `page` messages to the page, the page's
-//! to the car on the stream it is on. One page at a time: a newer one takes over. What passes is
-//! never logged: the page's messages hold the title.
-
 use std::{
     os::windows::io::AsRawHandle,
     sync::{
@@ -27,13 +20,11 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn};
 
 pub const PIPE: &str = r"\\.\pipe\GigaplayPage";
-/// The longest message either way: a state with its title, a command.
 pub const LINE: usize = 8 * 1024;
 
 struct Car {
     id: u64,
     out: UnboundedSender<Message>,
-    /// Its `hello` and `layout`, for a page that connects after they came.
     hello: Option<String>,
     layout: Option<String>,
 }
@@ -42,7 +33,6 @@ static CAR: Mutex<Option<Car>> = Mutex::new(None);
 static PAGE: Mutex<Option<(u64, UnboundedSender<String>)>> = Mutex::new(None);
 static IDS: AtomicU64 = AtomicU64::new(1);
 
-/// The car on a stream, its page messages heard until this is dropped.
 pub struct CarOn(u64);
 
 impl Drop for CarOn {
@@ -64,7 +54,6 @@ pub fn car_on(out: &UnboundedSender<Message>) -> CarOn {
     CarOn(id)
 }
 
-/// A car's message of type `page`, on to the page as one line.
 pub fn from_car(text: &str) {
     let Some((message, line)) = page_line(text) else { return };
     if let Ok(mut car) = CAR.lock()
@@ -79,8 +68,7 @@ pub fn from_car(text: &str) {
     to_page(line);
 }
 
-/// A page message as one line: a JSON object of type `page`, written again so it holds no line
-/// break, within `LINE`.
+/// Written again, so it holds no line break.
 fn page_line(text: &str) -> Option<(Value, String)> {
     let message: Value = serde_json::from_str(text).ok()?;
     let line = message.to_string();
@@ -91,7 +79,6 @@ fn to_page(line: String) -> bool {
     PAGE.lock().ok().and_then(|page| page.as_ref().map(|(_, page)| page.send(line).is_ok())).unwrap_or(false)
 }
 
-/// A line from the page, to the car as a `page` message.
 fn to_car(line: &str) {
     let Ok(Value::Object(mut message)) = serde_json::from_str::<Value>(line) else { return };
     message.insert("t".into(), json!("page"));
@@ -106,7 +93,6 @@ fn send_car(message: &Value) {
     }
 }
 
-/// The session at the PC's screen: Sunshine starts apps there.
 fn at_the_screen(pipe: &NamedPipeServer) -> bool {
     use windows_sys::Win32::System::{Pipes::GetNamedPipeClientSessionId, RemoteDesktop::WTSGetActiveConsoleSessionId};
     let mut session = u32::MAX;

@@ -1,6 +1,6 @@
 use std::sync::{
     Mutex,
-    atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 
 use windows_sys::Win32::{
@@ -10,8 +10,8 @@ use windows_sys::Win32::{
         Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW},
         WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW, FindWindowExW, GetCursorPos, GetMessageW,
-            GetSystemMetrics, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-            PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+            GetSystemMetrics, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, MF_CHECKED, MF_SEPARATOR,
+            MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON, SM_CYSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
             TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WNDPROC,
         },
     },
@@ -36,9 +36,7 @@ pub enum Event {
 
 const CLASS: &str = "GigaplayTray";
 const WINDOW_CLASS: &str = "GigaplayWindow";
-/// The icon's messages: lParam is the mouse message.
 const ICON: u32 = WM_APP + 1;
-/// wParam 1: open on a new code.
 const OPEN: u32 = WM_APP + 2;
 const LEAVE: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
@@ -51,8 +49,6 @@ static TIP: Mutex<String> = Mutex::new(String::new());
 type Handler<T> = Box<dyn Fn(T) + Send>;
 
 static CHOSEN: Mutex<Option<Handler<Event>>> = Mutex::new(None);
-/// Explorer restarted: the icon has to be added again.
-static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn chosen(event: Event) {
     if let Ok(chosen) = CHOSEN.lock()
@@ -75,9 +71,15 @@ fn add_icon(window: HWND) {
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = ICON;
     unsafe {
-        // This program's icon: resource 1 (build.rs).
-        let own =
-            LoadImageW(GetModuleHandleW(std::ptr::null()), 1 as _, IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+        // Resource 1 is the icon (build.rs).
+        let own = LoadImageW(
+            GetModuleHandleW(std::ptr::null()),
+            1 as _,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR | LR_SHARED,
+        );
         data.hIcon = if own.is_null() { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) } else { own };
     }
     set_tip(&mut data);
@@ -93,16 +95,17 @@ fn set_tip(data: &mut NOTIFYICONDATAW) {
 }
 
 pub fn tip(text: &str) {
-    match TIP.lock() {
-        Ok(mut tip) if *tip != text => *tip = text.to_string(),
-        _ => return,
+    if let Ok(mut tip) = TIP.lock() {
+        *tip = text.to_string();
     }
     let window = WINDOW.load(Ordering::SeqCst);
     if !window.is_null() {
         let mut data = icon_data(window);
         data.uFlags = NIF_TIP;
         set_tip(&mut data);
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } == 0 {
+            add_icon(window);
+        }
     }
 }
 
@@ -184,19 +187,15 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, wparam: WPARAM,
             WINDOW.store(std::ptr::null_mut(), Ordering::SeqCst);
             unsafe { PostQuitMessage(0) };
         }
-        other if other != 0 && other == TASKBAR_CREATED.load(Ordering::SeqCst) => add_icon(window),
         _ => return unsafe { DefWindowProcW(window, message, wparam, lparam) },
     }
     0
 }
 
-/// The icon by the clock, alone in its process. The window runs in its own process only while
-/// open. Each finds the other through a message-only window.
 pub fn start(on_choice: impl Fn(Event) + Send + 'static) {
     if let Ok(mut chosen) = CHOSEN.lock() {
         *chosen = Some(Box::new(on_choice));
     }
-    TASKBAR_CREATED.store(unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) }, Ordering::SeqCst);
     message_window(CLASS, Some(on_message), |window| {
         WINDOW.store(window, Ordering::SeqCst);
         add_icon(window);
@@ -227,10 +226,9 @@ fn message_window(class: &'static str, proc: WNDPROC, made: impl FnOnce(HWND) + 
 }
 
 pub fn remove() {
-    let window = WINDOW.load(Ordering::SeqCst);
+    let window = WINDOW.swap(std::ptr::null_mut(), Ordering::SeqCst);
     if !window.is_null() {
         unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(window)) };
-        // The icon's thread owns the window, and ends with it.
         unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
     }
 }
@@ -265,8 +263,6 @@ pub fn close_other() {
     }
 }
 
-/// The window's process, if open, comes forward. The icon was just clicked, so this process
-/// may hand it the right to come to the front.
 pub fn open_window(code: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId};
     let window = find(WINDOW_CLASS);

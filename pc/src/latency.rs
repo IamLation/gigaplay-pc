@@ -29,8 +29,6 @@ impl Latency {
         id.to_le_bytes()
     }
 
-    /// Pings travel as datagrams: an older one still pending when a newer one returns was lost.
-    /// An echo of no pending ping (a late one from the stream before) changes nothing.
     pub fn pong(&mut self, echo: &[u8], now: Instant) {
         let Some(id) = echo.get(..8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) else { return };
         let Some(at) = self.pending.iter().position(|&(pending, _)| pending == id) else { return };
@@ -56,7 +54,6 @@ impl Latency {
         self.pending.front().map_or(Duration::ZERO, |&(_, sent)| now.saturating_duration_since(sent))
     }
 
-    /// How far the latest round trip, or an unanswered ping's age, is above the window's fastest.
     pub fn queued(&self, now: Instant) -> Duration {
         let fastest = self.answered.iter().map(|&(_, rtt)| rtt).min().unwrap_or_default();
         self.latest().max(self.waiting(now)).saturating_sub(fastest)
@@ -80,7 +77,6 @@ impl Latency {
         Some((*rtts.first()?, rtts[rtts.len() / 2], *rtts.last()?))
     }
 
-    /// The link itself got slower: only the latest round trip is the base from now on.
     pub fn rebase(&mut self) {
         let older = self.answered.len().saturating_sub(1);
         self.answered.drain(..older);

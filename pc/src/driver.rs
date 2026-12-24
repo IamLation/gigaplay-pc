@@ -14,7 +14,6 @@ use crate::{
     win::{self, now_secs},
 };
 
-/// Its name where updates are published; pinned like the one the installer carries.
 pub const SETUP: &str = "ViGEmBus_Setup-1.22.0.exe";
 const SETUP_SHA256: &str = "89220a7865076b342892f98865f3499fb7c4cfd673159e89d352c360fd014c6a";
 const SERVICE: &str = "ViGEmBus";
@@ -30,8 +29,6 @@ fn file_exists() -> bool {
     win::system_dir().join(r"drivers\ViGEmBus.sys").exists()
 }
 
-/// Sunshine's warning within 20 s of its log's newest line: warnings from before a repair
-/// end up older than that.
 pub fn sunshine_says_missing(log: &str) -> bool {
     let (mut newest, mut warned): (Option<i64>, Option<i64>) = (None, None);
     for line in log.lines() {
@@ -44,13 +41,12 @@ pub fn sunshine_says_missing(log: &str) -> bool {
     matches!((newest, warned), (Some(n), Some(w)) if n - w <= 20_000)
 }
 
-/// "[2026-11-17 11:41:52.468]: ..." to milliseconds, in the PC's local time.
 fn stamp(line: &str) -> Option<i64> {
     let s = line.strip_prefix('[')?.get(..23)?;
     let num = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
     let (h, mi, sec, ms) = (num(11, 13)?, num(14, 16)?, num(17, 19)?, num(20, 23)?);
-    // Days since 1970-01-01: Howard Hinnant's days_from_civil.
+    // Howard Hinnant's days_from_civil.
     let y = if mo <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -74,7 +70,7 @@ pub fn report() -> Value {
 }
 
 pub fn check_in_background() {
-    // Through the shell, so the check doesn't inherit Sunshine's handles to this step.
+    // Through the shell: a spawned child would inherit Sunshine's handles.
     let started = std::env::current_exe()
         .map_err(anyhow::Error::from)
         .and_then(|exe| win::shell_execute("open", exe, "upkeep", windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE));
@@ -84,7 +80,6 @@ pub fn check_in_background() {
 }
 
 pub fn check_and_repair() {
-    // It runs beside Sunshine's step before an app: it never fails.
     match std::panic::catch_unwind(check) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => warn!("controller driver: {err:#}"),
@@ -160,8 +155,6 @@ fn may_try() -> bool {
     allowed
 }
 
-/// From the tries file ("<version> <count> <unix secs>"): whether to try now, and the count
-/// with this try.
 fn allowed(text: &str, version: &str, now: u64) -> (bool, u32) {
     let mut parts = text.split_whitespace();
     let (v, count, at) = (parts.next(), parts.next().and_then(|c| c.parse::<u32>().ok()), parts.next().and_then(|a| a.parse::<u64>().ok()));

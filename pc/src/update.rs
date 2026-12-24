@@ -1,4 +1,9 @@
-use std::fs;
+use std::{
+    fs,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -15,7 +20,6 @@ fn attempt_file() -> std::path::PathBuf {
     crate::state::data_dir().join("update-attempt.txt")
 }
 
-/// Switched to `version` within six hours and still not running it: don't loop.
 pub fn recently_tried(version: &str) -> bool {
     fs::read_to_string(attempt_file())
         .ok()
@@ -41,20 +45,33 @@ pub fn cleanup() {
     }
 }
 
-/// Where GitHub publishes each release that it built from the public code (`v0.2.N`).
 const RELEASES: &str = "https://github.com/IamLation/gigaplay-pc/releases/download";
 
-/// In the data folder while updates wait for the person ("Install updates automatically", off).
 pub const MANUAL: &str = "manual-updates";
 
-/// An update offered while updates wait for the person: installed when they turn them back on.
-static WAITING: std::sync::Mutex<Option<UpdateInfo>> = std::sync::Mutex::new(None);
+static OFFERED: std::sync::Mutex<Option<UpdateInfo>> = std::sync::Mutex::new(None);
+
+const AGAIN_AFTER: Duration = Duration::from_secs(3 * 3600);
+const STREAM_AT_MOST: Duration = Duration::from_secs(12 * 3600);
+
+pub fn note_offered(info: UpdateInfo) {
+    if let Ok(mut offered) = OFFERED.lock() {
+        *offered = Some(info);
+    }
+}
+
+fn waiting() -> Option<UpdateInfo> {
+    OFFERED.lock().ok()?.clone().filter(|offered| newer(&offered.v, crate::VERSION))
+}
+
+pub fn pending() -> Option<String> {
+    waiting().map(|info| info.v)
+}
 
 pub fn automatic() -> bool {
     !crate::state::data_dir().join(MANUAL).exists()
 }
 
-/// "Install updates automatically": on installs an update that was waiting.
 pub fn set_automatic(on: bool) {
     let file = crate::state::data_dir().join(MANUAL);
     let kept = if on { fs::remove_file(&file) } else { fs::write(&file, b"") };
@@ -64,47 +81,37 @@ pub fn set_automatic(on: bool) {
         tracing::warn!("the update setting won't hold across a restart: {err}");
     }
     info!(on, "install updates automatically");
-    let waiting = if on { WAITING.lock().ok().and_then(|mut w| w.take()) } else { None };
-    if let Some(info) = waiting {
-        tokio::spawn(async move {
-            if let Err(err) = apply(&info).await {
-                tracing::warn!("update to {} failed: {err:#}", info.v);
-            }
-        });
+    if on {
+        install();
     }
 }
 
-/// Keeps an offered update until updates are turned back on.
-pub fn wait_for_yes(info: UpdateInfo) {
-    info!(version = %info.v, "update available; automatic updates are off");
-    if let Ok(mut waiting) = WAITING.lock() {
-        *waiting = Some(info);
-    }
-}
-
-pub fn install_waiting() {
-    let Some(info) = WAITING.lock().ok().and_then(|mut w| w.take()) else { return };
-    info!(version = %info.v, "installing the waiting update, as asked in the window");
-    tokio::spawn(async move {
-        if let Err(err) = apply(&info).await {
-            tracing::warn!("update to {} failed: {err:#}", info.v);
+pub fn install() {
+    static AGAIN: AtomicBool = AtomicBool::new(false);
+    tokio::spawn(async {
+        let Err(err) = apply().await else { return };
+        tracing::warn!("the update failed: {err:#}");
+        if AGAIN.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(AGAIN_AFTER).await;
+        AGAIN.store(false, Ordering::SeqCst);
+        if automatic() {
+            install();
         }
     });
 }
 
-static OFFERED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-
-pub fn note_offered(version: &str) {
-    if let Ok(mut offered) = OFFERED.lock() {
-        *offered = Some(version.to_string());
+async fn stream_over() {
+    let (busy, since) = (|| crate::session::active() || crate::session::lingering(), Instant::now());
+    if busy() {
+        info!("the update waits until the stream ends, or the game the car left is closed");
+    }
+    while busy() && since.elapsed() < STREAM_AT_MOST {
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
-pub fn pending() -> Option<String> {
-    OFFERED.lock().ok()?.clone().filter(|offered| newer(offered, crate::VERSION))
-}
-
-/// A release version ("0.2.47", nothing after it) newer than this program's.
 fn newer(offered: &str, running: &str) -> bool {
     let release = |v: &str| -> Option<Vec<u64>> {
         let parts: Vec<u64> =
@@ -115,7 +122,6 @@ fn newer(offered: &str, running: &str) -> bool {
     release(offered).is_some_and(|offered| offered > running)
 }
 
-/// The checksum a release's SHA256SUMS gives a file ("<sha256>  <name>", as sha256sum writes it).
 fn checksum_of(sums: &str, name: &str) -> Option<String> {
     sums.lines().find_map(|line| {
         let (hash, file) = line.trim().split_once(char::is_whitespace)?;
@@ -123,11 +129,11 @@ fn checksum_of(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Installs a newer release, exactly as GitHub built it: the program and its checksum both come from
-/// the release on GitHub, so the media server can say that a version is out but can't change what
-/// gets installed, or send an older one.
-pub async fn apply(info: &UpdateInfo) -> Result<()> {
-    ensure!(newer(&info.v, crate::VERSION), "{} isn't a release newer than {}", info.v, crate::VERSION);
+async fn apply() -> Result<()> {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_one) = ONE.try_lock() else { return Ok(()) };
+    stream_over().await;
+    let Some(info) = waiting() else { return Ok(()) };
     let release = format!("{RELEASES}/v{}", info.v);
     info!(version = %info.v, "downloading update from GitHub");
     let client = crate::api::client();
@@ -138,39 +144,60 @@ pub async fn apply(info: &UpdateInfo) -> Result<()> {
     let hash = sha256(&bytes);
     ensure!(hash == want, "the download doesn't match the release ({hash})");
 
-    let mut waited = false;
-    while crate::session::active() || crate::session::lingering() {
-        if !waited {
-            info!(version = %info.v, "update downloaded; waiting until the stream ends");
-            waited = true;
-        }
-        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-    }
+    // A stream can have started meanwhile.
+    stream_over().await;
 
     let exe = std::env::current_exe()?;
     let new = exe.with_file_name("gigaplay-pc.new.exe");
     let mut old = exe.with_file_name("gigaplay-pc.old.exe");
-    fs::write(&new, &bytes).with_context(|| format!("write {}", new.display()))?;
+    crate::state::write_new(&new, &bytes)?;
     let _ = fs::remove_file(&old);
     if old.exists() {
-        // A window of the version before may still run the last one.
         old = exe.with_file_name(format!("gigaplay-pc.old.{}.exe", crate::win::now_secs()));
     }
-    fs::rename(&exe, &old).context("move the running program aside")?;
-    if let Err(err) = fs::rename(&new, &exe) {
-        let _ = fs::rename(&old, &exe);
-        return Err(err).context("put the new program in place");
-    }
+    swap(&new, &exe, &old).context("put the new program in place")?;
 
     let _ = fs::write(attempt_file(), format!("{} {}", info.v, crate::win::now_secs()));
     info!(version = %info.v, "updated; restarting");
-    // Windows restarts the service (its recovery actions).
     std::process::exit(3);
+}
+
+/// Windows replaces a running program in one move only if it has a second name.
+fn swap(new: &Path, exe: &Path, old: &Path) -> std::io::Result<()> {
+    if fs::hard_link(exe, old).is_err() {
+        fs::rename(exe, old)?;
+    }
+    crate::win::replace(new, exe).inspect_err(|_| {
+        if !exe.exists() {
+            let _ = fs::rename(old, exe);
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_running_program_is_replaced_and_goes_on() {
+        let dir = std::env::temp_dir().join(format!("gigaplay-swap-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let [new, exe, old] = ["new.exe", "program.exe", "old.exe"].map(|name| dir.join(name));
+        let ping = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\PING.EXE");
+        fs::copy(ping, &exe).unwrap();
+        fs::write(&new, "the new one").unwrap();
+        let mut running = std::process::Command::new(&exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        swap(&new, &exe, &old).unwrap();
+        assert_eq!(fs::read(&exe).unwrap(), b"the new one");
+        assert!(!new.exists() && fs::metadata(&old).unwrap().len() > 1000);
+        assert!(running.try_wait().unwrap().is_none(), "still running");
+
+        assert!(swap(&new, &exe, &dir.join("older.exe")).is_err(), "no new one");
+        assert_eq!(fs::read(&exe).unwrap(), b"the new one", "what is there stays");
+        running.kill().unwrap();
+        running.wait().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn only_newer_releases() {
@@ -185,11 +212,15 @@ mod tests {
     }
 
     #[test]
-    fn an_offered_release_is_pending_until_it_runs() {
-        note_offered("999.0.0");
-        assert_eq!(pending().as_deref(), Some("999.0.0"));
-        note_offered("999.0.0-test.1");
-        assert_eq!(pending(), None, "not a release");
+    fn the_newest_offer_waits_until_it_runs() {
+        let offered = |v: &str| {
+            note_offered(UpdateInfo { v: v.into(), sha256: String::new() });
+            pending()
+        };
+        assert_eq!(offered("999.0.0").as_deref(), Some("999.0.0"));
+        assert_eq!(offered("999.0.1").as_deref(), Some("999.0.1"), "in place of the one that waited, or failed");
+        assert_eq!(offered("0.0.0"), None, "not a newer one");
+        assert_eq!(offered("999.0.0-test.1"), None, "not a release");
     }
 
     #[test]
@@ -205,8 +236,6 @@ mod tests {
         assert_eq!(checksum_of("abc  gigaplay-pc.exe", "gigaplay-pc.exe"), None, "not a checksum");
     }
 
-    /// The real thing, by hand: `cargo test ... -- --ignored the_published_release`. Fetches v0.2.46's
-    /// SHA256SUMS and program from GitHub, as an update does, and checks one against the other.
     #[tokio::test]
     #[ignore]
     async fn the_published_release() {

@@ -1,18 +1,3 @@
-//! The car's player for an app it opened (`open-app`): the app's page read and driven through the
-//! DevTools pipe `crate::chrome` holds, for the car, through the service (`crate::pagepipe`).
-//!
-//! The car says `hello` once its stream plays; from then on the page's state (`page.js`) goes to it
-//! while it listens: what changed, and the film's position about once a second while it plays. Its
-//! commands are a fixed few (`Do`); nothing the car sends is run: no script, selector or address.
-//! Each verb on the film is a ladder of rungs, each checked on the page before the next is tried:
-//! the service's own player (`site.js`), the video itself, then the keys a player answers to; the
-//! rung that took goes first next time. `watch` lays the film over the page; `back` leaves it by the
-//! ways a page offers (`Leave`). While the car shows the page, the page is laid out at the car's
-//! size as a touch screen's (`layout`) and the windows it opens are followed; the car types into its
-//! fields, goes back through its history and home to the address the app opened. The probe's
-//! measures (`crate::probe`) go on beside it. If any of it fails, Chrome and the stream go on as
-//! before and the car keeps its touch.
-
 use std::{
     collections::{BTreeMap, HashMap},
     io::{PipeReader, PipeWriter, Write},
@@ -21,64 +6,66 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use crate::{devtools::Live, probe};
+use crate::{bridge, devtools::Live};
 
 const PAGE: &str = include_str!("page.js");
 const SITE: &str = include_str!("site.js");
-/// The page is looked at this often while the film is ours, and while the car shows the page: most
-/// often while it has a video, so a film that starts there is the car's at once.
 const WATCHING: Duration = Duration::from_millis(500);
 const BROWSING: Duration = Duration::from_millis(1500);
 const BROWSING_VIDEO: Duration = Duration::from_millis(250);
-/// While a rung is checked.
 const TRYING: Duration = Duration::from_millis(250);
-/// After a finger leaves the page, looked at twice: a field it focused opens the car's keyboard.
 const TOUCHED: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(800)];
 const TICK: Duration = Duration::from_millis(50);
-/// A way out of the film is given this long to take before the next is tried.
+const PAGE_WITHIN: Duration = Duration::from_secs(30);
+const ATTACH_EVERY: Duration = Duration::from_secs(2);
 const LEAVE_WAIT: Duration = Duration::from_millis(2500);
-/// Commands past this many in a second are dropped: a storm of taps can't hold the page.
 const COMMANDS_A_SECOND: u32 = 60;
-/// What the car is told of the page, each checked (`field`).
 const FIELDS: [&str; 22] = [
     "mode", "video", "film", "title", "sub", "art", "pos", "dur", "live", "buf", "paused", "wait", "ended", "rate", "h", "can", "cc", "focus", "focusn",
     "back", "laid", "hung",
 ];
-/// What the car may ask beyond the film.
 const HAS: [&str; 4] = ["layout", "nav", "text", "cc"];
-/// The text fields the car types into.
 const KINDS: [&str; 7] = ["text", "search", "email", "url", "tel", "number", "password"];
-/// The most the car types, or takes back, at once.
 const TEXT: usize = 500;
 
-/// One stream's page. Chrome quits when its pipe closes, so the end Chrome reads from stays open
-/// here until Chrome has exited, whatever becomes of the rest.
+/// Chrome quits when `_to_chrome` closes, so it stays open here until Chrome has exited.
 pub struct Bridge {
     _to_chrome: PipeWriter,
     done: mpsc::Receiver<()>,
 }
 
 impl Bridge {
-    /// Once Chrome has exited: waits at most `within` for the last lines.
     pub fn finish(self, within: Duration) {
         let _ = self.done.recv_timeout(within);
     }
 }
 
-/// The app `open-app` opened.
 pub(crate) struct Opened {
     pub app: &'static str,
-    /// Its address: Home goes there, and nowhere else.
     pub home: String,
-    /// Chrome's window, the screen the car's picture is: its size in pixels, and its dots per inch.
     pub screen: Box<dyn Fn() -> Option<(u32, u32, u32)> + Send>,
 }
 
+pub fn unpiped(url: &str, err: &anyhow::Error) {
+    off(bridge::app_of(url), "start", err);
+}
+
+fn off(app: &str, why: &str, err: &anyhow::Error) {
+    tracing::warn!("Chrome without its DevTools pipe: {err:#}");
+    tell(&format!("app={app} pipe=off why={why}"));
+}
+
+fn tell(found: &str) {
+    if let Err(err) = crate::local::measured(found) {
+        tracing::info!("measured {found} ({err:#})");
+    }
+}
+
 pub fn start(url: &str, pid: u32, from_chrome: PipeReader, to_chrome: PipeWriter) -> Bridge {
-    let app = probe::app_of(url);
+    let app = bridge::app_of(url);
     let opened = Opened { app, home: url.to_string(), screen: Box::new(move || crate::win::largest_window(pid).map(|(_, w, h, dpi)| (w, h, dpi))) };
     let (running, done) = mpsc::channel::<()>();
     match to_chrome.try_clone() {
@@ -86,21 +73,20 @@ pub fn start(url: &str, pid: u32, from_chrome: PipeReader, to_chrome: PipeWriter
             std::thread::spawn(move || {
                 let mut chrome = Live::new(from_chrome, to);
                 let car = link();
-                if catch_unwind(AssertUnwindSafe(|| run(&opened, &mut chrome, &car, probe::EVERY, &mut probe::tell))).is_err() {
+                if catch_unwind(AssertUnwindSafe(|| run(&opened, &mut chrome, &car, &mut tell))).is_err() {
                     drop(car);
-                    probe::tell(&format!("app={app} page=failed"));
+                    tell(&format!("app={app} page=failed"));
                     release(&mut chrome);
                 }
                 drop(running);
             });
         }
-        Err(err) => probe::off(app, "pipe", &err.into()),
+        Err(err) => off(app, "pipe", &err.into()),
     }
     Bridge { _to_chrome: to_chrome, done }
 }
 
-/// After the bridge failed: each page as Chrome would show it without us (its overrides go with
-/// our session).
+/// Chrome drops the size and touch overrides only once the session is detached.
 fn release<W: Write>(chrome: &mut Live<W>) {
     let Ok(targets) = chrome.call::<Value>(None, "Target.getTargets", json!({})) else { return };
     for target in targets["targetInfos"].as_array().into_iter().flatten().filter(|t| t["type"] == "page" && t["attached"] == true) {
@@ -108,14 +94,11 @@ fn release<W: Write>(chrome: &mut Live<W>) {
     }
 }
 
-/// The car, through the service: what it says, and a way to tell it.
 pub struct Car {
     from: mpsc::Receiver<Value>,
     to: Box<dyn Fn(Value) + Send>,
 }
 
-/// The line to the service, made again whenever it goes (the service restarted), for as long as
-/// the bridge runs. Lost, the bridge hears `{"car":"off"}`.
 fn link() -> Car {
     use tokio::{
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -179,8 +162,7 @@ fn link() -> Car {
     Car { from, to: Box::new(move |state| drop(to.send(state.to_string()))) }
 }
 
-/// The page's room in the car, in the page's own pixels: `w`×`h` while the car shows the page (the
-/// screen's top left), `fw`×`fh` the whole screen.
+/// CSS pixels: `w`×`h` is the page's part of the screen, `fw`×`fh` the whole screen.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Layout {
     w: u32,
@@ -189,7 +171,6 @@ struct Layout {
     fh: u32,
 }
 
-/// What the car may ask, and nothing else.
 #[derive(Debug, Clone, PartialEq)]
 enum Do {
     Hello,
@@ -200,17 +181,14 @@ enum Do {
     Seek(f64),
     Skip(f64),
     Back,
-    /// Our controls showing, their height at the stream's foot in its pixels (0: hidden).
+    /// Height in the stream's pixels, 0 when hidden.
     Controls(f64),
     Layout(Layout),
     Previous,
     Home,
-    /// Backspaces, then the text typed.
     Text(u32, String),
     Key(Key),
-    /// A finger left the page.
     Look,
-    /// A caption track of the film's, or none.
     Cc(Option<String>),
 }
 
@@ -255,7 +233,6 @@ fn command(message: &Value) -> Option<Do> {
     })
 }
 
-/// A field of the page's state as the car gets it: only its kind of value, titles cut short.
 fn field(name: &str, value: &Value) -> Value {
     let number = |per: f64| value.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map_or(Value::Null, |x| json!((x * per).round() / per));
     match name {
@@ -299,13 +276,10 @@ fn words(value: &Value, most: usize) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Leave {
-    /// Netflix's own way back from a film, then its front page.
     Netflix,
     Browse,
-    /// Back, if the address changed as the film started.
     History,
     Escape,
-    /// Its player's own back or close key, pressed.
     Close,
     Pause,
 }
@@ -316,12 +290,10 @@ const ANY_WAY: [Leave; 4] = [Leave::History, Leave::Escape, Leave::Close, Leave:
 struct Leaving {
     way: &'static [Leave],
     next: usize,
-    /// The film, and whether it was playing, when Back was pressed.
     film: Option<(Value, bool)>,
     since: Instant,
 }
 
-/// One way a verb is done on the film.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Rung {
     Site,
@@ -339,7 +311,6 @@ impl Rung {
     }
 }
 
-/// What a verb asked of the film, checked on the page.
 #[derive(Clone, Debug, PartialEq)]
 enum Want {
     Paused(bool),
@@ -348,7 +319,6 @@ enum Want {
 }
 
 impl Want {
-    /// Its family: the rung that took for one goes first for all.
     fn family(&self) -> &'static str {
         match self {
             Want::Paused(_) => "play",
@@ -357,7 +327,6 @@ impl Want {
         }
     }
 
-    /// How long a rung is given to show on the page.
     fn wait(&self) -> Duration {
         match self {
             Want::Paused(_) => Duration::from_millis(800),
@@ -383,7 +352,6 @@ struct Trying {
     since: Instant,
 }
 
-/// A page Chrome shows: the app's, or one of the windows it opened.
 struct Tab {
     target: String,
     session: String,
@@ -398,72 +366,76 @@ impl Tab {
 
 struct Page<'a> {
     opened: &'a Opened,
-    /// The app's page, then the windows it opened, the newest last: the car's.
     tabs: Vec<Tab>,
     to_car: &'a (dyn Fn(Value) + Send),
     listening: bool,
     watching: bool,
     due: Instant,
-    /// A second look asked for, after a finger left the page.
     looks: Option<Instant>,
     sent: Map<String, Value>,
     t_at: Instant,
     foot: f64,
     leaving: Option<Leaving>,
     trying: Option<Trying>,
-    /// Per family of verbs, the rung that took last.
     kept: HashMap<&'static str, Rung>,
     staged_at: Option<Instant>,
     second: (Instant, u32),
     layout: Option<Layout>,
-    /// The page is laid out at the car's size.
     laid: bool,
-    /// For the log: a car said hello, the film was laid over the page (and filled the window),
-    /// how many times each rung and each of the page's own steps took.
     heard: bool,
     stages: (u32, u32),
     counts: BTreeMap<String, u32>,
 }
 
-pub(crate) fn run<W: Write>(opened: &Opened, chrome: &mut Live<W>, car: &Car, every: Duration, tell: &mut dyn FnMut(&str)) {
+fn attach<W: Write>(chrome: &mut Live<W>, within: Duration) -> Result<(String, String)> {
+    let until = Instant::now() + within;
+    let page = loop {
+        let targets = chrome.call::<Value>(None, "Target.getTargets", json!({}));
+        let pages = targets.iter().flat_map(|targets| targets["targetInfos"].as_array().into_iter().flatten());
+        if let Some(page) = pages.filter(|target| target["type"] == "page").find_map(|page| page["targetId"].as_str()) {
+            break page.to_string();
+        }
+        if Instant::now() >= until {
+            targets?;
+            bail!("no page");
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let attached: Value = chrome.call(None, "Target.attachToTarget", json!({ "targetId": page, "flatten": true }))?;
+    let session = attached["sessionId"].as_str().context("no session")?;
+    Ok((page, session.to_string()))
+}
+
+pub(crate) fn run<W: Write>(opened: &Opened, chrome: &mut Live<W>, car: &Car, tell: &mut dyn FnMut(&str)) {
     let app = opened.app;
-    let (target, session) = match probe::attach(chrome, probe::PAGE_WITHIN) {
+    let (target, session) = match attach(chrome, PAGE_WITHIN) {
         Ok(attached) => attached,
         Err(_) => return tell(&format!("app={app} pipe=off why=page")),
     };
     let _ = chrome.call::<Value>(None, "Target.setDiscoverTargets", json!({ "discover": true }));
-    let mut measure = probe::Measure::new(app, &session);
-    tell(&measure.line(false));
+    tell(&format!("app={app} pipe=on"));
     let mut page = Page::new(opened, Tab::new(target, session), car.to.as_ref());
-    let mut measure_due = Instant::now();
+    let mut attach_due = Instant::now();
     loop {
         while let Ok(message) = car.from.try_recv() {
             page.heard(chrome, &message);
         }
-        if Instant::now() >= measure_due {
-            if page.tabs.is_empty()
-                && let Ok((target, session)) = probe::attach(chrome, Duration::ZERO)
-            {
-                measure.page(&session);
+        if page.tabs.is_empty() && Instant::now() >= attach_due {
+            attach_due = Instant::now() + ATTACH_EVERY;
+            if let Ok((target, session)) = attach(chrome, Duration::ZERO) {
                 page.tabs.push(Tab::new(target, session));
                 page.fit(chrome);
             }
-            measure.look(chrome, tell);
-            measure_due = Instant::now() + every;
         }
         if page.listening && Instant::now() >= page.due {
             page.look(chrome);
         }
         match chrome.event(TICK) {
-            Ok(Some(event)) => {
-                page.event(chrome, &event);
-                measure.heard(chrome, &event);
-            }
+            Ok(Some(event)) => page.event(chrome, &event),
             Ok(None) => {}
             Err(_) => break,
         }
     }
-    tell(&measure.line(true));
     if page.heard {
         tell(&page.line());
     }
@@ -496,7 +468,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// Its own player, where the service has one we know.
     fn site(&self) -> bool {
         matches!(self.opened.app, "netflix" | "peacock" | "disneyplus" | "hulu")
     }
@@ -598,7 +569,6 @@ impl<'a> Page<'a> {
         self.looks = Some(now + TOUCHED[1]);
     }
 
-    /// `page.js`, in a world of ours in the page Chrome shows at `at`.
     fn script<W: Write>(&mut self, chrome: &mut Live<W>, at: usize, verb: &str, arg: Value) -> Result<Value> {
         let Some(tab) = self.tabs.get_mut(at) else { bail!("no page") };
         if tab.frame.is_none() {
@@ -613,13 +583,11 @@ impl<'a> Page<'a> {
         evaluated(chrome.call(Some(&tab.session), "Runtime.evaluate", params)?)
     }
 
-    /// `page.js` in the page the car is shown.
     fn page<W: Write>(&mut self, chrome: &mut Live<W>, verb: &str, arg: Value) -> Result<Value> {
         let Some(at) = self.tabs.len().checked_sub(1) else { bail!("no page") };
         self.script(chrome, at, verb, arg)
     }
 
-    /// `site.js`, in the page's own world: only on the services it knows.
     fn own<W: Write>(&mut self, chrome: &mut Live<W>, verb: &str, arg: Value) -> Result<Value> {
         let Some(tab) = self.tabs.last().filter(|_| self.site()) else { bail!("no player of its own") };
         let expression = format!("({SITE})({}, {}, {arg})", json!(self.opened.app), json!(verb));
@@ -650,8 +618,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// Into the field with the focus: Backspaces, then the text as a keyboard's input method gives
-    /// it, whatever its characters.
     fn text<W: Write>(&self, chrome: &mut Live<W>, back: u32, s: &str) {
         let Some(session) = self.session() else { return };
         for _ in 0..back {
@@ -662,10 +628,7 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// The page laid out for the car: while it shows the page, at its size in the screen's top
-    /// left, as a touch screen's; while the film is ours, the whole screen at the same scale. Drawn
-    /// that much larger, in the window as it is (without `scale` the page shows at its own size in
-    /// the window's corner, and the screen's touches land as if it filled it).
+    /// Without `scale` Chrome draws it small in a corner, yet takes touches as if it filled the window.
     fn fit<W: Write>(&mut self, chrome: &mut Live<W>) {
         let Some(layout) = self.layout else { return };
         let Some((pixels, points)) = (self.opened.screen)().and_then(|screen| scale(layout, screen)) else {
@@ -700,7 +663,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// A verb on the film, by its rungs: the one that took last first.
     fn ask<W: Write>(&mut self, chrome: &mut Live<W>, verb: &'static str, want: Want) {
         let mut rungs = match want {
             Want::Cc(_) => vec![Rung::Site, Rung::Video],
@@ -720,7 +682,6 @@ impl<'a> Page<'a> {
         self.climb(chrome);
     }
 
-    /// The next rung that can be tried; none left, the verb didn't take.
     fn climb<W: Write>(&mut self, chrome: &mut Live<W>) {
         loop {
             let Some(trying) = self.trying.as_mut() else { return };
@@ -740,7 +701,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// One rung: whether it could be tried here.
     fn rung<W: Write>(&mut self, chrome: &mut Live<W>, want: &Want, rung: Rung) -> bool {
         let (verb, arg) = match want {
             Want::Paused(true) => ("pause", Value::Null),
@@ -774,7 +734,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// The verb being tried, against the page: taken, or the next rung once this one had its time.
     fn check<W: Write>(&mut self, chrome: &mut Live<W>, state: &Value) {
         let Some(trying) = self.trying.as_ref() else { return };
         if trying.want.reached(state) {
@@ -788,7 +747,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// The page's state, with its own player's clock and captions where it has them.
     fn read<W: Write>(&mut self, chrome: &mut Live<W>) -> Result<Value> {
         let mut state = self.page(chrome, "state", Value::Null)?;
         if !state.is_object() {
@@ -869,8 +827,6 @@ impl<'a> Page<'a> {
         (self.to_car)(message);
     }
 
-    /// What the car hasn't heard: every field that changed; the position when anything else did,
-    /// once a second while the film plays, and when it jumped.
     fn changes(&mut self, state: &Value, now: Instant) -> Option<Value> {
         let mut out = Map::new();
         for name in FIELDS.into_iter().filter(|name| *name != "pos") {
@@ -900,7 +856,6 @@ impl<'a> Page<'a> {
         })
     }
 
-    /// The page the car is shown: where it is in its history, and its entries.
     fn history<W: Write>(&self, chrome: &mut Live<W>) -> Option<(usize, Vec<Value>)> {
         let history: Value = chrome.call(Some(&self.session()?), "Page.getNavigationHistory", json!({})).ok()?;
         Some((history["currentIndex"].as_u64()? as usize, history["entries"].as_array()?.clone()))
@@ -910,7 +865,6 @@ impl<'a> Page<'a> {
         self.tabs.len() > 1 || self.history(chrome).is_some_and(|(at, _)| at > 0)
     }
 
-    /// The page before this one; from a window's first page, the window closed.
     fn previous<W: Write>(&mut self, chrome: &mut Live<W>) {
         match self.history(chrome) {
             Some((at, entries)) if at > 0 => {
@@ -931,7 +885,6 @@ impl<'a> Page<'a> {
         self.touched(Instant::now());
     }
 
-    /// The address the app opened, in its own page, the windows it opened closed.
     fn home<W: Write>(&mut self, chrome: &mut Live<W>) {
         while self.tabs.len() > 1 {
             if let Some(tab) = self.tabs.pop() {
@@ -945,7 +898,6 @@ impl<'a> Page<'a> {
         self.touched(Instant::now());
     }
 
-    /// The page the car is shown, brought to the front.
     fn shown<W: Write>(&mut self, chrome: &mut Live<W>) {
         if let Some(tab) = self.tabs.last() {
             let _ = chrome.call::<Value>(None, "Target.activateTarget", json!({ "targetId": tab.target }));
@@ -953,8 +905,6 @@ impl<'a> Page<'a> {
         self.due = Instant::now();
     }
 
-    /// Chrome's own news of its pages: a window the page opened is followed (full screen, laid out
-    /// as the page is), one closed or gone is let go, one that crashed counted.
     fn event<W: Write>(&mut self, chrome: &mut Live<W>, event: &Value) {
         let params = &event["params"];
         let ours = |tab: &Tab, target: &Value| *target == tab.target.as_str();
@@ -996,8 +946,6 @@ impl<'a> Page<'a> {
         }
     }
 
-    /// Back, while the film is ours: each way out until the film is gone, or stops when it was
-    /// playing.
     fn leave<W: Write>(&mut self, chrome: &mut Live<W>, state: &Value) {
         let Some(leaving) = self.leaving.as_mut() else { return };
         let (film, playing) = leaving.film.get_or_insert_with(|| (state["film"].clone(), state["paused"] == false)).clone();
@@ -1049,8 +997,6 @@ impl<'a> Page<'a> {
     }
 }
 
-/// The screen's pixels per one of the page's, and the window's points (its pixels at 100%) per one:
-/// the same across and down, or the car's picture isn't the screen as the car lays it out.
 fn scale(layout: Layout, (width, height, dpi): (u32, u32, u32)) -> Option<(f64, f64)> {
     let (across, down) = (f64::from(width) / f64::from(layout.fw), f64::from(height) / f64::from(layout.fh));
     (across > 0.0 && (across - down).abs() <= across * 0.05).then(|| (across, across * 96.0 / f64::from(dpi)))
@@ -1072,12 +1018,10 @@ enum Key {
 impl Key {
     const ALL: [Key; 9] = [Key::Space, Key::Left, Key::Right, Key::Up, Key::Down, Key::Escape, Key::Enter, Key::Backspace, Key::Tab];
 
-    /// By its code, as a browser names it.
     fn named(code: &str) -> Option<Key> {
         Key::ALL.into_iter().find(|key| key.names().1 == code)
     }
 
-    /// Its name, code, Windows key number and what it types, as Chrome's DevTools take a key.
     fn names(self) -> (&'static str, &'static str, u32, &'static str) {
         match self {
             Key::Space => (" ", "Space", 32, " "),
@@ -1109,7 +1053,6 @@ impl Car {
 
 #[cfg(test)]
 impl Opened {
-    /// An app opened at its home, on a screen of 1024×768 at 100%.
     pub fn named(app: &'static str) -> Self {
         Self { app, home: "https://www.example.com/home".into(), screen: Box::new(|| Some((1024, 768, 96))) }
     }
@@ -1216,7 +1159,6 @@ mod tests {
             "paused": false, "wait": false, "ended": false, "rate": 1, "h": 720, "can": { "seek": true }, "mode": "browse", "hung": false, "_videos": 1 })
     }
 
-    /// A page with a video element, but no film yet (its film still loading, or none at all).
     fn no_film(videos: u64) -> Value {
         json!({ "video": "none", "film": 0, "_staged": 0, "_videos": videos })
     }
@@ -1270,8 +1212,6 @@ mod tests {
         assert_eq!(scale(layout, (1280, 720, 96)), None, "a 16:9 screen in a 4:3 picture: the car's taps would land elsewhere");
     }
 
-    /// Chrome on the other end of real pipes: each call answered by `answer` and kept; `say` sends
-    /// an event of Chrome's own; `close` closes Chrome's side.
     struct Chrome {
         calls: Arc<Mutex<Vec<Value>>>,
         writes: Arc<Mutex<Option<PipeWriter>>>,
@@ -1296,7 +1236,6 @@ mod tests {
             self.calls().into_iter().filter(|call| call["method"] == method).collect()
         }
 
-        /// The verbs `page.js` (or with `site`, `site.js`) was run with, and their arguments.
         fn ran(&self, site: bool) -> Vec<(String, Value)> {
             self.calls().iter().filter_map(|call| ran(call, site)).collect()
         }
@@ -1328,7 +1267,6 @@ mod tests {
                 let call: Value = serde_json::from_slice(&message).unwrap();
                 kept.lock().unwrap().push(call.clone());
                 let result = answer(&call);
-                // (a page that hangs: no answer at all)
                 if result == "hangs" {
                     continue;
                 }
@@ -1344,10 +1282,6 @@ mod tests {
         (Live::new(from_chrome, to_chrome), Chrome { calls, writes })
     }
 
-    /// A service's page with a film, as `page.js` and `site.js` would find it: `state` its video's,
-    /// `own` its own player's clock (null: none). The verbs change them, but for those in `deaf`
-    /// on the video, which the page doesn't take; its player's keys move its video too. Its history
-    /// is at `history`; a window it opened is `S2`'s, a page of its own.
     struct Service {
         state: Arc<Mutex<Value>>,
         own: Arc<Mutex<Value>>,
@@ -1410,7 +1344,7 @@ mod tests {
                             }
                             json!(true)
                         }
-                        _ => json!({ "vw": 1280, "vh": 960, "videos": [] }),
+                        _ => Value::Null,
                     };
                     json!({ "result": { "type": "object", "value": value } })
                 }
@@ -1434,7 +1368,6 @@ mod tests {
             self.heard.lock().unwrap().clone()
         }
 
-        /// The last the car heard of `name`.
         fn now(&self, name: &str) -> Value {
             self.heard().iter().rev().find_map(|m| m.get(name).cloned()).unwrap_or(Value::Null)
         }
@@ -1447,7 +1380,7 @@ mod tests {
         let car = Car { from, to: Box::new(move |message| kept.lock().unwrap().push(message)) };
         let told = std::thread::spawn(move || {
             let mut told = Vec::new();
-            run(&opened, &mut live, &car, Duration::from_secs(60), &mut |line| told.push(line.to_string()));
+            run(&opened, &mut live, &car, &mut |line| told.push(line.to_string()));
             told
         });
         Running { say, heard, told }
@@ -1692,6 +1625,33 @@ mod tests {
     }
 
     #[test]
+    fn without_a_page_the_log_says_so_and_chrome_goes_on() {
+        let (mut live, chrome) = chrome(|_| json!({}));
+        chrome.close();
+        let mut told = Vec::new();
+        run(&Opened::named("netflix"), &mut live, &Car::none(), &mut |line| told.push(line.to_string()));
+        assert_eq!(told, ["app=netflix pipe=off why=page"]);
+    }
+
+    #[test]
+    fn a_page_whose_session_was_lost_is_found_again() {
+        let (live, chrome) = chrome(Service::new(film(61.0)).answers());
+        let car = bridge(Opened::named("other"), live);
+        car.say(json!({ "do": "hello" }));
+        settle();
+        chrome.say("Target.detachedFromTarget", json!({ "sessionId": "S1" }));
+        settle();
+        car.say(json!({ "do": "seek", "to": 600 }));
+        settle();
+        settle();
+        assert_eq!(car.now("pos"), json!(600.0));
+        chrome.close();
+        let told = car.told.join().unwrap();
+        assert_eq!(chrome.called("Target.attachToTarget").len(), 2);
+        assert_eq!(told, ["app=other pipe=on", "app=other page=on watched=0 filled=0 rungs=seek.video.1"]);
+    }
+
+    #[test]
     fn a_window_the_page_opens_is_followed_and_let_go() {
         let service = Service::new(film(61.0));
         let (live, chrome) = chrome(service.answers());
@@ -1812,12 +1772,6 @@ mod tests {
         assert_eq!(page.foot, 0.0, "dropped");
     }
 
-    /// A service's page: its front page with a search field, then at 3 s a film's address and, a few
-    /// seconds of it recorded here, its film of 15 minutes, its title in Media Session (its line
-    /// the page's own size, as the page sees it, and where it was last pressed), a caption track,
-    /// its captions box and close key;
-    /// back from the film's address, the film is gone. Searching "abc" is a page of its own,
-    /// "win" opens a window. On it, a player of Netflix's kind.
     const SERVICE: &str = r#"<body style="margin:0;background:#222">
 <input id="q" type="search" style="position:fixed;left:20px;top:20px;width:300px;height:40px">
 <div id="player" style="position:relative;top:80px;width:1100px;height:619px;transform:translateZ(0)"></div>
@@ -1864,13 +1818,7 @@ const videoPlayer = { getAllPlayerSessionIds: () => ["watch-1"], getVideoPlayerB
 window.netflix = { appContext: { state: { playerApp: { getAPI: () => ({ videoPlayer }) } } } };
 </script>"#;
 
-    /// `page.js` and `site.js` in a real Chrome full screen, driving `SERVICE` as the car would,
-    /// once as any app and once as Netflix: the page laid out at the car's size and pressed where the
-    /// screen says, the film driven, its captions shown, then the page searched, gone back through
-    /// and home, and a window it opens followed and closed. By hand:
-    /// `cargo test drives_a_service_in_chrome -- --ignored --nocapture` (`--do-not-de-elevate`:
-    /// see `crate::probe`'s Chrome test; a window under others is drawn and timed as one in view,
-    /// so its film loads and records).
+    /// As administrator, Chrome restarts itself without the pipe unless `--do-not-de-elevate` is given.
     #[test]
     #[ignore]
     fn drives_a_service_in_chrome() {
@@ -1947,8 +1895,6 @@ window.netflix = { appContext: { state: { playerApp: { getAPI: () => ({ videoPla
                 (json!("Test Film"), json!(format!("800x{}", fh - 100)), json!(900.0), json!(false)),
                 "{app}"
             );
-            // A press on the screen's pixel under one of the page's, as the car's touch reaches the
-            // PC: it lands on that one of the page's.
             let press = |x: f64, y: f64| {
                 let scale = f64::from(width) / f64::from(fw);
                 let (x, y) = ((x * scale).round() as u32, (y * scale).round() as u32);

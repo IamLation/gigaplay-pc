@@ -1,10 +1,3 @@
-//! The window's own title bar, drawn by the page. The caption goes (WM_NCCALCSIZE, as Windows
-//! Terminal does) and the frame's other sides stay, so the window keeps its resize edges, shadow,
-//! Aero Snap, Win+arrows and Alt+Space. WebView2 covers the client area, so two invisible windows
-//! lie on it: a band along the top edge that resizes, and one over the page's maximize button that
-//! answers HTMAXBUTTON, which Windows 11's snap layouts flyout needs; the page hears its hover and
-//! press. WebView2 drags the window by the page's `app-region: drag` itself.
-
 use std::{
     ffi::c_void,
     sync::{
@@ -47,7 +40,7 @@ const SINK: &str = "GigaplaySink";
 const EDGE: isize = 1;
 const BUTTON: isize = 2;
 
-/// The page's maximize button, in CSS pixels.
+/// CSS pixels.
 #[derive(Deserialize, Debug, PartialEq, Clone, Copy)]
 pub struct Rect {
     pub x: f64,
@@ -57,7 +50,6 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// In the window's pixels at `dpi`, or nothing for a rect no button has.
     fn at(self, dpi: u32) -> Option<RECT> {
         let sane = [self.x, self.y].iter().all(|v| (0.0..=16384.0).contains(v)) && [self.w, self.h].iter().all(|v| (1.0..=512.0).contains(v));
         let scale = f64::from(dpi.max(96)) / 96.0;
@@ -101,14 +93,11 @@ fn update(change: impl FnOnce(&mut Look)) {
     }
 }
 
-/// Windows' own "Transparency effects" (Settings, Personalization, Colors): off, Mica is a plain colour.
 fn transparency() -> bool {
     crate::win::reg_number(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency") != Some(0)
 }
 
-/// Dark frame, and Mica behind the whole window where Windows has it (11 22H2 and later). The
-/// empty blur region lets the client area's transparent pixels show it. → whether Mica is behind
-/// the window, so the page can be transparent
+/// Mica shows through the client area only with a blur region, which may be empty.
 pub fn dress(window: HWND, resizable: bool) -> bool {
     let dark: i32 = 1;
     let mica = DWMSBT_MAINWINDOW;
@@ -131,12 +120,11 @@ pub fn dress(window: HWND, resizable: bool) -> bool {
     backdrop
 }
 
-/// WM_SETTINGCHANGE: transparency effects may have been switched.
 pub fn settings_changed() {
     update(|look| look.mica = BACKDROP.load(Ordering::SeqCst) && transparency());
 }
 
-/// WM_ERASEBKGND: black lets Mica through (it is drawn transparent), ink is the page's own colour.
+/// Black is drawn transparent, which lets Mica through.
 pub fn erase(window: HWND, dc: HDC) {
     let mut area = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe {
@@ -151,20 +139,15 @@ pub fn erase(window: HWND, dc: HDC) {
     }
 }
 
-/// The resize frame's thickness: the top band's height, and how far a maximized window reaches
-/// past its screen.
 fn frame(dpi: u32) -> i32 {
     unsafe { GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) }
 }
 
-/// The window's size without its caption. `client` is the window rect the system proposes;
-/// Windows' own frame sizing has already taken the sides and bottom out of it.
 fn without_caption(client: &mut RECT, top: i32, maximized: bool, frame: i32) {
     client.top = top + if maximized { frame } else { 0 };
 }
 
-/// An auto-hidden taskbar shows when the mouse reaches the screen's edge, which a window covering
-/// all of it would take: a maximized window leaves it two pixels.
+/// An auto-hidden taskbar can't open over a window that covers the screen's edge.
 fn leave_room(client: &mut RECT, edge: u32) {
     match edge {
         ABE_TOP => client.top += 2,
@@ -175,7 +158,6 @@ fn leave_room(client: &mut RECT, edge: u32) {
     }
 }
 
-/// WM_NCCALCSIZE.
 pub fn calc_size(window: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let client = lparam as *mut RECT;
     let top = unsafe { (*client).top };
@@ -215,13 +197,11 @@ fn autohidden_taskbars(window: HWND) -> Vec<u32> {
         .collect()
 }
 
-/// WM_SIZE (not minimized): the window's state for the page, and the invisible windows moved.
 pub fn sized(window: HWND) {
     update(|look| look.maximized = unsafe { IsZoomed(window) } != 0);
     place(window);
 }
 
-/// Along the top band, which way it resizes, by how near a corner `x` is.
 fn top_edge(x: i32, width: i32, corner: i32) -> u32 {
     if x < corner {
         HTTOPLEFT
@@ -261,7 +241,7 @@ fn sink(window: HWND, id: isize) -> HWND {
     }
 }
 
-/// After the page's WebView2 is made, so they lie above it.
+/// Only after the page's WebView2 is made: these windows have to lie above it.
 pub fn attach(window: HWND) {
     BUTTON_SINK.store(sink(window, BUTTON), Ordering::SeqCst);
     EDGE_SINK.store(sink(window, EDGE), Ordering::SeqCst);
@@ -291,7 +271,6 @@ fn place(window: HWND) {
     }
 }
 
-/// The page's `window` asks: its buttons, and where its maximize button is.
 pub fn act(window: HWND, act: crate::bridge::WindowAct, max: Option<Rect>) {
     use crate::bridge::WindowAct;
     let command = match act {

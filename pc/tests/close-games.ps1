@@ -1,11 +1,3 @@
-# End's close step on real Windows (CI): fake games in a fake Steam library
-# and an Epic folder, then `gigaplay-pc.exe close-games <folder>` the way
-# Sunshine runs it when an app quits.
-#
-# - a tool already open before the stream (like Wallpaper Engine): stays open
-# - a Steam game started during the stream: closed
-# - the Epic app's own game: closed
-# - a windowed game: closed politely (WM_CLOSE), reported in the log
 param([Parameter(Mandatory = $true)] [string] $Exe)
 $ErrorActionPreference = 'Stop'
 
@@ -18,8 +10,6 @@ $games = Join-Path $library 'steamapps\common\Some Game'
 $epic = Join-Path $root 'Epic Games\Fort'
 New-Item -ItemType Directory -Force $tools, $games, (Join-Path $epic '.egstore') | Out-Null
 
-# libraryfolders.vdf the way Steam writes it (doubled backslashes), and Steam's
-# own registry value (forward slashes).
 $q = '"'
 $vdf = "${q}libraryfolders${q}`n{`n`t${q}0${q}`n`t{`n`t`t${q}path${q}`t`t${q}$($steam.Replace('\', '\\'))${q}`n`t}`n" +
        "`t${q}1${q}`n`t{`n`t`t${q}path${q}`t`t${q}$($library.Replace('\', '\\'))${q}`n`t}`n}`n"
@@ -38,7 +28,6 @@ function Start-Fake([string] $path) {
 $tool = Start-Fake (Join-Path $tools 'tool.exe')
 Start-Sleep -Seconds 3
 
-# What the service writes when the car starts an app.
 $program = Join-Path $env:ProgramFiles 'Gigaplay'
 $data = Join-Path $program 'data'
 New-Item -ItemType Directory -Force $data | Out-Null
@@ -48,8 +37,6 @@ Start-Sleep -Milliseconds 300
 $game = Start-Fake (Join-Path $games 'game.exe')
 $fort = Start-Fake (Join-Path $epic 'fort.exe')
 
-# A windowed one (Notepad answers WM_CLOSE by closing). Best effort: the
-# runner may not show windows.
 $windowed = $null
 $notepad = Join-Path $env:SystemRoot 'System32\notepad.exe'
 if (Test-Path $notepad) {

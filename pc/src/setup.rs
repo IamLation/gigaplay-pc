@@ -1,6 +1,6 @@
 use std::fs;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use tracing::info;
 
 use crate::{
@@ -13,7 +13,6 @@ use crate::{
 };
 
 const READ_RUN: &str = "0x1200a9";
-/// The service restarted once to run with its SID.
 const RESTARTED: &str = "sid-restart";
 
 pub fn run(fresh: bool, quiet: bool) -> Result<()> {
@@ -39,10 +38,9 @@ fn set_up(fresh: bool, progress: &Progress) -> Result<()> {
     ensure!(sunshine::installed(), "Sunshine isn't installed. Run Gigaplay Setup again.");
     winsvc::configure()?;
     let sid = winsvc::sid()?;
-    // LocalService keeps the rights an earlier version gave it until `migrate` hands them over.
     let local_service = state::local_service_kept();
 
-    let mut state = State::load()?;
+    let mut state = State::load_or_new()?;
     if state.unique_id.is_none() {
         state.unique_id = Some(state::random_hex(8));
     }
@@ -50,8 +48,6 @@ fn set_up(fresh: bool, progress: &Progress) -> Result<()> {
     progress.start(0);
     sunshine::stop_service().ok();
     sunshine::write_config(fresh)?;
-    // A login of ours where Sunshine has none, or has ours from an install that was removed with
-    // its password. Someone else's login is left alone.
     if state.sunshine_user.is_none() && (fresh || !sunshine::has_credentials() || sunshine::login_is_ours()) {
         let user = "gigaplay".to_string();
         let pass = state::random_text(32);
@@ -71,9 +67,9 @@ fn set_up(fresh: bool, progress: &Progress) -> Result<()> {
     progress.start(1);
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     runtime.block_on(async {
-        sunshine::wait_ready(&state, 90).await?;
+        sunshine::wait_ready(&state, 90).await.context("Sunshine didn't start")?;
         if !sunshine::is_paired(&state).await {
-            // So pairing pins the certificate in Sunshine's file, not the stale one.
+            // `pair` would pin the old certificate while `pairing` still holds it.
             state.pairing = None;
             state.pairing = Some(sunshine::pair(&state).await?);
             state.save()?;
@@ -100,15 +96,6 @@ fn set_up(fresh: bool, progress: &Progress) -> Result<()> {
     Ok(())
 }
 
-/// The program folder and everything in it are reset in place (`acl::secure_tree`), as only
-/// administrators may write in Program Files: SYSTEM and Administrators everything, everyone (owners
-/// too, so a file LocalService wrote for an earlier version stops being its) read and run, and the
-/// service's entries (`state::service_aces`), LocalService's too while `local_service`: they may
-/// replace the program (updates) but not move the folder. Nothing comes from Program Files, whose
-/// CREATOR OWNER entry gave LocalService full control of each update it wrote. The logs and data
-/// folders in it are made ours first (`state::make_dir`) and keep their own lists
-/// (`state::private_aces`). Whether the hand-over is done is read from the program folder's own
-/// list and the program's (`state::local_service_kept`).
 fn secure_program_dir(sid: &str, local_service: bool) -> Result<()> {
     let own = [install::logs_dir(), state::data_dir()];
     for dir in &own {
@@ -119,11 +106,7 @@ fn secure_program_dir(sid: &str, local_service: bool) -> Result<()> {
     acl::secure_tree(&install::install_dir(), &aces, &own)
 }
 
-/// For a PC set up by an earlier version, before each app. First the service gets its own SID,
-/// with LocalService keeping its rights in the program, logs and data folders and on Sunshine's
-/// service. Once the service says it runs with that SID, those rights go, the program folder's
-/// last: while it still grants them, the hand-over isn't done, so one that stops partway is done
-/// again.
+/// The program folder goes last: `state::local_service_kept` reads from it whether this is done.
 pub fn migrate() -> Result<()> {
     if !winsvc::has_own_sid() {
         // A service's SID resolves before it is given one.
@@ -142,8 +125,6 @@ pub fn migrate() -> Result<()> {
     Ok(())
 }
 
-/// In the service, once idle: whether to exit so Windows restarts it with the SID `migrate` gave
-/// it. Once only, so a SID that still doesn't come can't make it restart at every pause.
 pub fn restart_for_own_sid() -> bool {
     if winsvc::runs_with_own_sid() {
         return false;

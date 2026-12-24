@@ -15,7 +15,6 @@ pub struct SteamGame {
     pub last_played: u64,
 }
 
-/// appmanifest StateFlags: fully installed (an update may still be due).
 const FULLY_INSTALLED: u64 = 4;
 
 const NOT_GAMES: &[u32] = &[
@@ -40,8 +39,6 @@ fn is_tool(id: u32, name: &str) -> bool {
         || n.contains(" sdk ")
 }
 
-/// The service sees only the machine's key; `close-games` and `launch` run in the person's
-/// session and see theirs too.
 fn installs() -> Vec<PathBuf> {
     [
         (HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
@@ -85,7 +82,6 @@ pub fn games() -> Vec<SteamGame> {
             }
             let Ok(bytes) = std::fs::read(entry.path()) else { continue };
             let Some(m) = parse_manifest(&String::from_utf8_lossy(&bytes)) else { continue };
-            // A folder's name, never a path: `..` would point End at the whole library.
             let plain = !m.installdir.is_empty() && !m.installdir.contains(['\\', '/']) && m.installdir != "." && m.installdir != "..";
             let folder = apps.join("common").join(&m.installdir);
             if m.flags & FULLY_INSTALLED == 0 || !plain || !folder.is_dir() || m.name.is_empty() || is_tool(m.id, &m.name) || !seen.insert(m.id) {
@@ -164,7 +160,6 @@ fn pairs(text: &str) -> Vec<(usize, String, String)> {
     out
 }
 
-/// `"path" "D:\\SteamLibrary"`, or `"1" "D:\\SteamLibrary"` in the old format.
 fn vdf_paths(text: &str) -> Vec<PathBuf> {
     pairs(text)
         .into_iter()
@@ -210,7 +205,7 @@ pub fn launch(args: &[String]) -> anyhow::Result<()> {
         while !big_picture_open() && started.elapsed() < BIG_PICTURE_WAIT {
             std::thread::sleep(Duration::from_millis(250));
         }
-        // Let it finish drawing before the game takes the screen.
+        // Big Picture needs a moment to finish drawing.
         std::thread::sleep(Duration::from_millis(800));
     }
     open(&format!("steam://rungameid/{id}"))?;

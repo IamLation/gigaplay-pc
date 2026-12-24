@@ -1,5 +1,3 @@
-//! WebView2Loader's functions, ours: the GNU target can only import its DLL at start, and updates bring only the exe.
-
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
@@ -45,7 +43,6 @@ fn version(text: &str) -> Option<[u32; 4]> {
     parts.try_into().ok()
 }
 
-/// A channel and its `EBWebView` folder.
 type Registered = (usize, String);
 
 pub fn pick(registered: &[Registered], exists: impl Fn(&Path) -> bool) -> Option<Runtime> {
@@ -156,7 +153,7 @@ unsafe extern "system" fn compare_versions(a: *const u16, b: *const u16, result:
     0
 }
 
-/// What the import library would have supplied.
+/// Stands in for WebView2Loader.dll, which the GNU target can only import at start.
 mod exported {
     #![allow(non_upper_case_globals)]
     use std::ffi::c_void;

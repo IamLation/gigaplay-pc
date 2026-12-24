@@ -1,10 +1,5 @@
 'use strict';
 
-// Writes installer/THIRD-PARTY.txt: installer/notice.txt, then the license of everything
-// GigaplaySetup.exe carries and every Rust crate linked into the program.
-//   node scripts/notices.js           write it
-//   node scripts/notices.js --check   fail if the committed file is out of date
-
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
@@ -43,7 +38,6 @@ function licenseFiles(pkg) {
   if (pkg.license_file) files.push(path.resolve(dir, pkg.license_file));
   if (files.length) return [...new Set(files)].sort();
   if (pkg.repository === 'https://github.com/wravery/webview2-rs') return [path.join(INSTALLER, 'licenses', 'webview2-rs.txt')];
-  // A crate published without its license file: the standard text of a license it offers.
   const standard = ['Apache-2.0', 'BSL-1.0'].find((id) => (pkg.license || '').split(/[\s/()]+/).includes(id));
   if (!standard) throw new Error(`${pkg.name} ${pkg.version} has no license file`);
   return [path.join(INSTALLER, 'licenses', standard + '.txt')];

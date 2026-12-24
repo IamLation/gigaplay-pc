@@ -17,17 +17,18 @@ const state = {
   unlinked: null,
   games: null,
   settings: null,
-  checked: null,
   installing: false,
   logs: null,
   flow: null,
   menu: false,
+  playing: false,
   pin: null,
   pinEdit: null,
+  pinWait: false,
   pinError: null,
 };
 
-let pinDraft = '';
+let pinDraft = { old: '', pin: '', again: '' };
 
 const send = (message) => window.ipc && window.ipc.postMessage(JSON.stringify(message));
 
@@ -45,6 +46,7 @@ const GLYPHS = {
   info: 'M128,24A104,104,0,1,0,232,128,104.11,104.11,0,0,0,128,24Zm-4,48a12,12,0,1,1-12,12A12,12,0,0,1,124,72Zm12,112a16,16,0,0,1-16-16V128a8,8,0,0,1,0-16,16,16,0,0,1,16,16v40a8,8,0,0,1,0,16Z',
   wrench: 'M232,96a72,72,0,0,1-100.94,66L79,222.22c-.12.14-.26.29-.39.42a32,32,0,0,1-45.26-45.26c.14-.13.28-.27.43-.39L94,124.94a72.07,72.07,0,0,1,83.54-98.78,8,8,0,0,1,3.93,13.19L144,80l5.66,26.35L176,112l40.65-37.52a8,8,0,0,1,13.19,3.93A72.6,72.6,0,0,1,232,96Z',
   external: 'M228,104a12,12,0,0,1-24,0V69l-59.51,59.51a12,12,0,0,1-17-17L187,52H152a12,12,0,0,1,0-24h64a12,12,0,0,1,12,12Zm-44,24a12,12,0,0,0-12,12v64H52V84h64a12,12,0,0,0,0-24H48A20,20,0,0,0,28,80V208a20,20,0,0,0,20,20H176a20,20,0,0,0,20-20V140A12,12,0,0,0,184,128Z',
+  lock: 'M208,80H176V56a48,48,0,0,0-96,0V80H48A16,16,0,0,0,32,96V208a16,16,0,0,0,16,16H208a16,16,0,0,0,16-16V96A16,16,0,0,0,208,80ZM96,56a32,32,0,0,1,64,0V80H96Z',
   power: 'M116,128V48a12,12,0,0,1,24,0v80a12,12,0,0,1-24,0Zm66.55-82a12,12,0,0,0-13.1,20.1C191.41,80.37,204,103,204,128a76,76,0,0,1-152,0c0-25,12.59-47.63,34.55-61.95A12,12,0,0,0,73.45,46C44.56,64.78,28,94.69,28,128a100,100,0,0,0,200,0C228,94.69,211.44,64.78,182.55,46Z',
 };
 
@@ -81,8 +83,8 @@ const PAGES = [
 const USES = {
   apps: ['hello', 'services', 'signing', 'arming'],
   games: ['games'],
-  cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming', 'pin', 'pinEdit', 'pinError'],
-  settings: ['hello', 'status', 'settings', 'checked', 'installing', 'logs'],
+  cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming', 'playing', 'pin', 'pinEdit', 'pinWait', 'pinError'],
+  settings: ['hello', 'status', 'settings', 'installing', 'logs'],
 };
 
 function h(tag, props, ...kids) {
@@ -146,11 +148,10 @@ function go(to) {
   state.menu = false;
   if (to === 'apps') askServices();
   if (to === 'cars') {
-    if (!state.code || state.code.error) askCode();
+    freshCode();
     askCars();
   }
   if (to === 'games') askGames();
-  if (to === 'settings') state.checked = null;
   render(moved);
   if (moved) document.getElementById('scroll').scrollTop = 0;
 }
@@ -163,17 +164,26 @@ function askServices() {
 function askCars() {
   if (state.cars === undefined || (state.cars && state.cars.error)) state.cars = 'waiting';
   send({ do: 'cars' });
+  render();
 }
 
 function askCode() {
+  if (state.code === 'waiting') return;
   state.code = 'waiting';
   state.copied = false;
   send({ do: 'code' });
+  render();
+}
+
+function freshCode() {
+  const c = state.code;
+  if (!c || c.error || Date.now() - c.at > 50 * 60e3) askCode();
 }
 
 function askGames() {
   if (state.games !== 'waiting') state.games = state.games && state.games.games ? state.games : 'waiting';
   send({ do: 'games' });
+  render();
 }
 
 const ask = (what) => send({ do: 'ask', ask: what });
@@ -246,13 +256,31 @@ function strip() {
       s.main && button(s.main.label, 'graphite', () => act(s.main), { small: true }),
     );
   }
-  if (!s.main) return null;
+  if (!s.main) return s.offer_pin ? pinOffer() : null;
   return h(
     'div',
     { class: 'strip', role: 'status' },
     h('span', { class: 'thumb glyph' }, icon(s.state === 'repair' ? 'alert' : 'power')),
     h('div', { class: 'what' }, h('b', {}, s.title), h('span', {}, s.text)),
     button(s.main.label, 'white', () => act(s.main), { small: true }),
+  );
+}
+
+function pinOffer() {
+  const answer = (set) => {
+    state.status.offer_pin = false;
+    send({ do: 'pin_offered' });
+    if (!set) return render();
+    go('cars');
+    editPin('set');
+  };
+  return h(
+    'div',
+    { class: 'strip', role: 'status' },
+    h('span', { class: 'thumb glyph' }, icon('lock')),
+    h('div', { class: 'what' }, h('b', {}, 'Your car is linked. Want a PIN?'), h('span', {}, 'With one, your car asks for it before it plays here.')),
+    button('Not now', 'ghost', () => answer(false), { small: true }),
+    button('Set a PIN', 'white', () => answer(true), { small: true, k: 'offer-set' }),
   );
 }
 
@@ -419,71 +447,102 @@ function cars() {
   );
 }
 
-function editPin(on) {
-  state.pinEdit = on ? 'editing' : null;
+function editPin(what) {
+  state.pinEdit = what || null;
+  state.pinWait = false;
   state.pinError = null;
-  pinDraft = '';
+  pinDraft = { old: '', pin: '', again: '' };
   render();
+  focusPin();
+}
+
+function focusPin() {
+  const next = [...document.querySelectorAll('.pin-form input')].find((field) => !field.value);
+  if (next) next.focus();
+  return !!next;
 }
 
 function savePin() {
-  if (!/^\d{4,8}$/.test(pinDraft)) {
+  if (focusPin()) return;
+  const what = state.pinEdit;
+  const { old, pin, again } = pinDraft;
+  const typed = (what === 'set' ? [] : [old]).concat(what === 'remove' ? [] : [pin]);
+  if (!typed.every((each) => /^\d{4,8}$/.test(each))) {
     state.pinError = 'A PIN is 4 to 8 digits.';
+    return render();
+  }
+  if (what !== 'remove' && pin !== again) {
+    state.pinError = 'The new PINs aren’t the same.';
+    pinDraft = { old, pin: '', again: '' };
+    shown = '';
     render();
+    focusPin();
     return;
   }
-  state.pinEdit = 'waiting';
   state.pinError = null;
-  send({ do: 'pin', pin: pinDraft });
+  state.pinWait = true;
+  send(what === 'remove' ? { do: 'no_pin', old } : { do: 'pin', pin, old: what === 'change' ? old : null });
   render();
 }
 
-function pinForm() {
+function pinField(key, label, hint) {
   const field = h('input', {
     class: 'pin-field',
     type: 'password',
     inputmode: 'numeric',
     autocomplete: 'new-password',
     maxlength: '8',
-    placeholder: '4 to 8 digits',
-    'aria-label': 'New PIN',
-    'data-k': 'pin-field',
-    disabled: state.pinEdit === 'waiting',
+    placeholder: hint || label,
+    'aria-label': label,
+    'data-k': 'pin-' + key,
+    disabled: state.pinWait,
     oninput: (e) => {
       e.target.value = e.target.value.replace(/\D/g, '').slice(0, 8);
-      pinDraft = e.target.value;
+      pinDraft[key] = e.target.value;
     },
     onkeydown: (e) => e.key === 'Enter' && savePin(),
   });
-  field.value = pinDraft;
-  setTimeout(() => document.activeElement !== field && !field.disabled && field.focus(), 0);
+  field.value = pinDraft[key];
+  return field;
+}
+
+function pinForm() {
+  const what = state.pinEdit;
   return h(
     'div',
     { class: 'pin-form' },
-    field,
-    button('Save', 'white', savePin, { small: true, waiting: state.pinEdit === 'waiting' }),
-    button('Cancel', 'ghost', () => editPin(false), { small: true }),
+    what !== 'set' && pinField('old', 'Current PIN'),
+    what !== 'remove' && pinField('pin', 'New PIN', what === 'set' && '4 to 8 digits'),
+    what !== 'remove' && pinField('again', 'New PIN again'),
+    button(what === 'remove' ? 'Remove PIN' : 'Save', what === 'remove' ? 'danger' : 'white', savePin, { small: true, waiting: state.pinWait, k: 'pin-save' }),
+    button('Cancel', 'ghost', () => editPin(), { small: true }),
   );
+}
+
+function forgotPin() {
+  if (state.playing) {
+    state.pinError = 'Stop what’s playing first.';
+    return render();
+  }
+  editPin();
+  send({ do: 'forgot_pin' });
 }
 
 function pinSection() {
   const len = state.pin;
+  const what = state.pinEdit;
   const keys = len
-    ? [
-        button('Change PIN', 'graphite', () => editPin(true), { small: true }),
-        button('Remove', 'ghost', () => {
-          state.pinEdit = 'waiting';
-          send({ do: 'no_pin' });
-          render();
-        }, { small: true, waiting: state.pinEdit === 'waiting' }),
-      ]
-    : [button('Set a PIN', 'graphite', () => editPin(true), { small: true, disabled: len == null })];
+    ? [button('Change PIN', 'graphite', () => editPin('change'), { small: true }), button('Remove', 'ghost', () => editPin('remove'), { small: true })]
+    : [button('Set a PIN', 'graphite', () => editPin('set'), { small: true, disabled: len == null })];
   return section(
     'PIN',
     null,
     h('p', { class: 'sub' }, len ? `Your car asks for this ${len}-digit PIN before it plays, again every 12 hours.` : 'Ask for a PIN in your car before it can play anything on this PC.'),
-    state.pinEdit === 'editing' || (state.pinEdit === 'waiting' && pinDraft) ? pinForm() : h('div', { class: 'pin-keys' }, ...keys),
+    what ? pinForm() : h('div', { class: 'pin-keys' }, ...keys),
     state.pinError && h('p', { class: 'note error', role: 'status' }, state.pinError),
+    state.playing && (what === 'set' || what === 'change') && h('p', { class: 'meta' }, 'Saving it stops what’s playing. Your car goes on once it has the PIN.'),
+    (what === 'change' || what === 'remove') &&
+      h('div', { class: 'pin-keys' }, h('p', { class: 'meta' }, 'Forgot it? An administrator of this PC can take it off.'), button('Forgot PIN', 'ghost', forgotPin, { small: true })),
   );
 }
 
@@ -542,24 +601,25 @@ function games() {
 const empty = (glyph, title, text, key) => h('div', { class: 'empty' }, icon(glyph), h('h2', {}, title), h('p', {}, text), key);
 
 function updateLine() {
-  const c = state.checked;
-  const s = state.status || {};
-  if (c === 'waiting') return 'Checking…';
-  if (c && c.error) return c.error;
-  const found = (c && c.update) || s.update;
-  const automatic = c ? c.auto_update : s.auto_update;
-  if (found && state.installing) return `Installing version ${found}. Gigaplay restarts by itself.`;
-  if (found) return automatic ? `Version ${found} installs by itself when no game is streaming.` : `Version ${found} is ready to install.`;
-  if (c && !c.online) return 'This PC can’t reach Gigaplay right now, so it can’t check.';
-  return c ? 'You have the latest version.' : 'Gigaplay for PC updates itself.';
+  const { update: found, auto_update: automatic } = state.status || {};
+  if (!found) return 'Gigaplay for PC updates itself.';
+  if (state.installing) return `Installing version ${found}. Gigaplay restarts by itself.`;
+  return automatic ? `Version ${found} installs by itself when no game is streaming.` : `Version ${found} is ready to install.`;
+}
+
+function installNow() {
+  state.installing = true;
+  ask('install_update');
+  setTimeout(() => {
+    state.installing = false;
+    render();
+  }, 60e3);
+  render();
 }
 
 function settings() {
   const s = state.status;
   const hello = state.hello || {};
-  const c = state.checked;
-  const found = (c && c.update) || (s && s.update);
-  const automatic = c ? c.auto_update : s && s.auto_update;
   const logs = state.logs;
   const err = state.settings && state.settings.error;
   return page(
@@ -593,18 +653,7 @@ function settings() {
         row(
           `Gigaplay for PC ${hello.version || ''}`,
           updateLine(),
-          found &&
-            !automatic &&
-            button('Install now', 'white', () => {
-              state.installing = true;
-              ask('install_update');
-              render();
-            }, { small: true, disabled: state.installing }),
-          button('Check for updates', 'graphite', () => {
-            state.checked = 'waiting';
-            send({ do: 'check_updates' });
-            render();
-          }, { small: true, waiting: c === 'waiting' }),
+          s && s.update && !s.auto_update && button('Install now', 'white', installNow, { small: true, disabled: state.installing }),
         ),
         row(
           'Logs',
@@ -892,8 +941,10 @@ window.gigaplay = {
         document.documentElement.classList.toggle('mica', !!m.mica);
         break;
       case 'status':
+        if (m.offer_pin && !(state.status && state.status.offer_pin) && state.page === 'cars') askCars();
         state.status = m;
-        if (m.pin != null && !state.pinEdit) state.pin = m.pin;
+        state.playing = m.stream === 'playing';
+        if (m.pin != null) state.pin = m.pin;
         if (m.playing && !state.games) askGames();
         break;
       case 'services':
@@ -905,10 +956,12 @@ window.gigaplay = {
         break;
       case 'cars':
         state.cars = Array.isArray(m.cars) ? m.cars : m.error ? { error: m.error } : null;
+        // An unlink ends the code that let the car in.
+        if (state.unlinking && Array.isArray(m.cars) && !m.cars.some((car) => car.id === state.unlinking)) askCode();
         state.unlinking = null;
         break;
       case 'code':
-        state.code = m.error ? { error: m.error } : { code: m.code };
+        state.code = m.error ? { error: m.error } : { code: m.code, at: Date.now() };
         break;
       case 'copied':
         state.copied = m.ok;
@@ -919,16 +972,24 @@ window.gigaplay = {
         }, 2000);
         break;
       case 'pin':
-        state.pinEdit = null;
-        state.pinError = m.error || null;
         if (m.ok) {
           state.pin = m.pin;
-          pinDraft = '';
+          editPin();
+          break;
         }
+        state.pinWait = false;
+        state.pinError = m.error;
+        pinDraft.old = '';
+        render();
+        focusPin();
         break;
       case 'unlinked':
         state.unlinked = m;
-        if (m.ok) askCars();
+        if (m.ok) {
+          state.unlinking = null;
+          askCars();
+          askCode();
+        }
         break;
       case 'games':
         state.games = m;
@@ -936,9 +997,6 @@ window.gigaplay = {
       case 'settings':
         state.settings = m;
         if (state.hello) state.hello.start_with_windows = m.start_with_windows;
-        break;
-      case 'checked':
-        state.checked = m;
         break;
       case 'logs':
         state.logs = m.ok ? null : m;
@@ -977,7 +1035,9 @@ addEventListener('resize', () => render());
 addEventListener('blur', () => document.documentElement.classList.add('away'));
 addEventListener('focus', () => {
   document.documentElement.classList.remove('away');
-  if (state.mode === 'app' && state.page === 'apps') askServices();
+  if (state.mode !== 'app') return;
+  if (state.page === 'apps') askServices();
+  if (state.page === 'cars') freshCode();
 });
 
 function start() {

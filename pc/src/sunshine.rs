@@ -1,7 +1,7 @@
 use std::{
-    collections::HashSet,
     ffi::OsStr,
     fs,
+    io::ErrorKind,
     path::PathBuf,
     process::Command,
     sync::Mutex,
@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Services::{SERVICE_AUTO_START, SERVICE_DEMAND_ST
 
 use crate::{
     acl,
+    api::within,
     state::{Pairing, State},
     ui,
     win::{self, hidden},
@@ -40,30 +41,25 @@ pub const HTTP_PORT: u16 = 47989;
 pub const WEB_PORT: u16 = 47990;
 pub const SERVICE: &str = "SunshineService";
 pub const CLIENT_NAME: &str = "Gigaplay";
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+const CLOSE_WITHIN: Duration = Duration::from_secs(60);
 
 pub type Host = MoonlightHost<TokioHyperClient>;
 
-/// Set by setup and Repair only: the person may change them afterwards.
 const SETUP_SETTINGS: &[(&str, &str)] = &[
     ("gamepad_driver", "vigembus"),
     ("dd_configuration_option", "verify_only"),
     // The display follows the stream's size.
     ("dd_resolution_option", "auto"),
 ];
-/// Set by setup, and kept through Sunshine's API at each start of the service.
 const KEPT_SETTINGS: &[(&str, &str)] = &[
-    // The controller the PC announces for each game (`controller_for` in session.rs).
     ("gamepad", "auto"),
-    // The display keeps its own refresh rate: a 240 Hz screen sends frames at most ~4 ms old.
     ("dd_refresh_rate_option", "disabled"),
-    // The display goes back when the app quits, not on every disconnect: a quality change reconnects.
     ("dd_config_revert_on_disconnect", "disabled"),
     ("nvenc_preset", "4"),
     ("nvenc_spatial_aq", "enabled"),
-    // Its tray's pop-ups would be on the streamed screen, with Windows' chime.
     ("system_tray", "disabled"),
 ];
-/// Only for a Sunshine we installed: nothing but this PC can reach it.
 const FRESH_SETTINGS: &[(&str, &str)] = &[("bind_address", "127.0.0.1"), ("origin_web_ui_allowed", "pc")];
 
 pub fn install_dir() -> PathBuf {
@@ -84,33 +80,39 @@ pub fn installed() -> bool {
 
 pub fn write_config(fresh: bool) -> Result<()> {
     let path = config_dir().join("sunshine.conf");
-    let current = fs::read_to_string(&path).unwrap_or_default();
+    let current = match fs::read(&path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+        current => current.with_context(|| format!("read {}", path.display()))?,
+    };
     let extra: &[(&str, &str)] = if fresh { FRESH_SETTINGS } else { &[] };
     let wanted: Vec<(&str, &str)> = SETUP_SETTINGS.iter().chain(KEPT_SETTINGS).chain(extra).copied().collect();
 
-    let mut done = HashSet::new();
-    let mut lines = Vec::new();
-    for line in current.lines() {
-        let key = line.split('=').next().unwrap_or("").trim();
-        match wanted.iter().find(|(k, _)| *k == key) {
-            Some((k, v)) => {
-                if done.insert(*k) {
-                    lines.push(format!("{k} = {v}"));
-                }
-            }
-            None => lines.push(line.to_string()),
-        }
-    }
-    for (k, v) in &wanted {
-        if !done.contains(k) {
-            lines.push(format!("{k} = {v}"));
-        }
-    }
-
     fs::create_dir_all(config_dir())?;
-    fs::write(&path, lines.join("\n") + "\n").with_context(|| format!("write {}", path.display()))?;
+    fs::write(&path, with_settings(&current, &wanted)).with_context(|| format!("write {}", path.display()))?;
     info!(fresh, "wrote Sunshine settings");
     Ok(())
+}
+
+/// Bytes, not text: an editor can have saved the person's own lines in another encoding.
+fn with_settings(conf: &[u8], wanted: &[(&str, &str)]) -> Vec<u8> {
+    let mut left = wanted.to_vec();
+    let mut lines = Vec::with_capacity(conf.len());
+    for line in conf.split_inclusive(|&b| b == b'\n') {
+        let key = line.split(|&b| b == b'=').next().unwrap_or_default().trim_ascii();
+        if !wanted.iter().any(|(k, _)| k.as_bytes() == key) {
+            lines.extend_from_slice(line);
+        } else if let Some(at) = left.iter().position(|(k, _)| k.as_bytes() == key) {
+            let (k, v) = left.remove(at);
+            lines.extend_from_slice(format!("{k} = {v}\n").as_bytes());
+        }
+    }
+    if lines.last().is_some_and(|&b| b != b'\n') {
+        lines.push(b'\n');
+    }
+    for (k, v) in left {
+        lines.extend_from_slice(format!("{k} = {v}\n").as_bytes());
+    }
+    lines
 }
 
 fn web_user() -> Option<String> {
@@ -127,7 +129,6 @@ pub fn login_is_ours() -> bool {
     web_user().is_some_and(|user| our_login(&user))
 }
 
-/// "gigawatch": the login an earlier version set.
 fn our_login(user: &str) -> bool {
     matches!(user, "gigaplay" | "gigawatch")
 }
@@ -145,7 +146,6 @@ pub fn set_credentials(user: &str, pass: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sunshine starts only when the car needs it (`demand.rs`), by Gigaplay's service (`sid`).
 pub fn set_on_demand(sid: &str) -> Result<()> {
     let service = service(ServiceAccess::CHANGE_CONFIG | ServiceAccess::READ_CONTROL | ServiceAccess::WRITE_DAC)?;
     set_start(&service, SERVICE_DEMAND_START)?;
@@ -158,8 +158,6 @@ pub fn set_on_demand(sid: &str) -> Result<()> {
     Ok(())
 }
 
-/// Where LocalService may start and stop Sunshine, `sid` may too, and LocalService no longer
-/// unless `keep_local_service`.
 pub fn hand_over(sid: &str, keep_local_service: bool) -> Result<()> {
     let service = service(ServiceAccess::READ_CONTROL | ServiceAccess::WRITE_DAC)?;
     let current = acl::service_dacl(&service)?;
@@ -170,8 +168,6 @@ pub fn hand_over(sid: &str, keep_local_service: bool) -> Result<()> {
     acl::set_service_dacl(&service, &with_control(&kept, sid))
 }
 
-/// Uninstalling: Sunshine stays (it may be someone's for other things) without our step, games
-/// and rights, and starts with Windows again. Its files change while it's stopped.
 pub fn give_back(sid: Option<&str>) -> Result<()> {
     if let Err(err) = stop_service() {
         warn!("Sunshine didn't stop: {err:#}");
@@ -248,7 +244,6 @@ pub fn may_control() -> bool {
     open_service().is_ok()
 }
 
-/// Sunshine's service restarts its program; this restarts the service.
 pub fn restart_on_failure() -> Result<()> {
     use windows_service::service::{ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod};
     let service = service(ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)?;
@@ -310,28 +305,31 @@ fn new_host(state: &State) -> Result<Host> {
 pub async fn host(state: &State) -> Result<Host> {
     let host = new_host(state)?;
     if let Some(pairing) = &state.pairing {
-        host.set_identity(
+        let ours = host.set_identity(
             ClientIdentifier::from_pem(pem::parse(&pairing.client_cert)?),
             ClientSecret::from_pem(pem::parse(&pairing.client_key)?),
             ServerIdentifier::from_pem(pem::parse(&pairing.server_cert)?),
-        )
-        .await
-        .context("connect to Sunshine")?;
+        );
+        within(ANSWER_WITHIN, ours).await.context("connect to Sunshine")?;
     }
     Ok(host)
+}
+
+pub async fn cancel(state: &State) -> Result<()> {
+    within(CLOSE_WITHIN, host(state).await?.cancel()).await.map(drop)
 }
 
 pub async fn wait_ready(state: &State, secs: u64) -> Result<()> {
     let host = new_host(state)?;
     let deadline = Instant::now() + Duration::from_secs(secs);
     loop {
-        match host.server_info().await {
+        match within(ANSWER_WITHIN, host.server_info()).await {
             Ok(_) => return Ok(()),
             Err(err) if Instant::now() < deadline => {
-                tracing::debug!("Sunshine not ready yet: {err}");
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tracing::debug!("Sunshine not ready yet: {err:#}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            Err(err) => bail!("Sunshine didn't start: {err}"),
+            Err(err) => return Err(err),
         }
     }
 }
@@ -404,7 +402,7 @@ pub async fn update_settings(state: &State) -> Result<bool> {
     Ok(true)
 }
 
-/// Saving replaces the whole file: everything goes back, less what Sunshine adds to its answer.
+/// Sunshine replaces the whole file on a save, so every setting goes back.
 async fn save_config(state: &State, config: Value, changes: &[(&str, String)]) -> Result<()> {
     let Value::Object(mut config) = config else { bail!("Sunshine's settings are unreadable") };
     for key in ["status", "platform", "version"] {
@@ -419,9 +417,6 @@ async fn save_config(state: &State, config: Value, changes: &[(&str, String)]) -
     Ok(())
 }
 
-/// `global_prep_cmd` with our step: before each app the stream's sound, after it closing the
-/// games; elevated, in the person's session. Others' steps stay. None: already there, or
-/// unreadable and left alone.
 fn with_close_games(current: &str) -> Option<String> {
     let program = crate::games::this_program();
     let ours = json!({ "do": format!("{program} stream-sound"), "undo": format!("{program} close-games"), "elevated": true });
@@ -442,15 +437,12 @@ pub fn has_our_step(config: &Value) -> bool {
     serde_json::from_str::<Vec<Value>>(prep).is_ok_and(|list| list.iter().any(is_ours))
 }
 
-/// Quits the running app, waiting for its undo steps (closing the games) and the display.
 pub async fn close_app(state: &State) -> Result<()> {
-    let reply: Value =
-        request(state, Method::POST, "/api/apps/close")?.timeout(Duration::from_secs(60)).json(&json!({})).send().await?.error_for_status()?.json().await?;
+    let reply: Value = request(state, Method::POST, "/api/apps/close")?.timeout(CLOSE_WITHIN).json(&json!({})).send().await?.error_for_status()?.json().await?;
     ensure!(reply.get("status").and_then(Value::as_bool) == Some(true), "Sunshine didn't close the app: {reply}");
     Ok(())
 }
 
-/// From the file: everyone on the PC may read Sunshine's config folder but its credentials.
 pub fn log_tail(max: u64) -> Result<String> {
     win::file_tail(&log_path(), max).context("read Sunshine's log")
 }
@@ -462,21 +454,17 @@ fn api_login(state: &State) -> Result<(&str, &str)> {
     }
 }
 
-/// Sunshine's certificate: the one recorded at pairing, or before that its file (which
-/// administrators can read, as setup does).
-/// The one Sunshine's web interface shows, as pairing gave it, else from Sunshine's `cert`
-/// setting: relative to its config folder, as Sunshine reads it.
 fn certificate(state: &State) -> Result<String> {
     if let Some(pairing) = &state.pairing {
         return Ok(pairing.server_cert.clone());
     }
-    let conf = fs::read_to_string(config_dir().join("sunshine.conf")).unwrap_or_default();
+    let conf = fs::read(config_dir().join("sunshine.conf")).unwrap_or_default();
+    let conf = String::from_utf8_lossy(&conf);
     let set = conf.lines().filter_map(|line| line.split_once('=')).find(|(key, _)| key.trim() == "cert").map(|(_, value)| value.trim().trim_matches('"'));
     let path = config_dir().join(set.filter(|path| !path.is_empty()).unwrap_or(r"credentials\cacert.pem"));
     fs::read_to_string(&path).with_context(|| format!("read Sunshine's certificate {}", path.display()))
 }
 
-/// Sunshine's web API: our login goes to nothing but Sunshine's certificate.
 fn request(state: &State, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
     static CLIENT: Mutex<Option<(String, reqwest::Client)>> = Mutex::new(None);
     let (user, pass) = api_login(state)?;
@@ -523,7 +511,7 @@ async fn approve_with_api(state: &State, pin: &str) -> Result<()> {
     for _ in 0..90 {
         let response = request(state, Method::GET, "/api/pin")?.timeout(Duration::from_secs(60)).send().await?;
         let body = if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED) {
-            // An older Sunshine: no list of waiting requests, just the PIN.
+            // An older Sunshine has no list of waiting requests.
             json!({ "pin": pin, "name": CLIENT_NAME })
         } else {
             let list: PendingList = response.error_for_status()?.json().await?;
@@ -549,6 +537,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_sunshine_that_takes_a_question_and_never_answers_is_given_up() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = Host::new("127.0.0.1".into(), mute.local_addr().unwrap().port(), None).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let asked = Instant::now();
+        let err = runtime.block_on(within(Duration::from_secs(1), host.server_info())).unwrap_err().to_string();
+        assert_eq!(err, "no answer in 1 s");
+        assert!(asked.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn gigaplay_may_start_and_stop_sunshine_once() {
         let installed = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)";
         let sid = "S-1-5-80-1-2-3-4-5";
@@ -558,6 +558,17 @@ mod tests {
         let older = format!("{installed}{}", control("LS"));
         assert_eq!(with_control(&without_control(&older, &["LS"]), sid), ours, "LocalService's right handed over");
         assert_eq!(without_control(&ours, &["LS", sid]), installed, "given back");
+    }
+
+    #[test]
+    fn the_persons_own_settings_stay_byte_for_byte() {
+        let wanted = [("gamepad", "auto"), ("nvenc_preset", "4")];
+        assert_eq!(with_settings(b"", &wanted), b"gamepad = auto\nnvenc_preset = 4\n");
+        let conf = b"file_apps = D:\\Jeux d\xe9mo\\apps.json\r\n\n# mine\ngamepad=x360\nfps = [60]\ngamepad = ds4\nsunshine_name = Caf\xe9";
+        let set = with_settings(conf, &wanted);
+        let expected = b"file_apps = D:\\Jeux d\xe9mo\\apps.json\r\n\n# mine\ngamepad = auto\nfps = [60]\nsunshine_name = Caf\xe9\nnvenc_preset = 4\n";
+        assert_eq!(set, expected, "ours once, in their places");
+        assert_eq!(with_settings(&set, &wanted), set, "the same again");
     }
 
     #[test]

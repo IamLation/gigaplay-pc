@@ -13,7 +13,6 @@ pub struct Manifest {
     pub launch_exe: String,
 }
 
-/// The start of a binary manifest.
 const MAGIC: u32 = 0x44BE_C00C;
 const HEAD_BYTES: u64 = 512 * 1024;
 
@@ -77,7 +76,7 @@ fn parse_manifest(bytes: &[u8]) -> Option<Manifest> {
     let compressed = bytes.get(36)? & 1 == 1;
     let body = bytes.get(header..)?;
     let data = if compressed {
-        // Only the start is needed, and only the start was read.
+        // Only the start of the file was read, so a body that ends early is no error.
         match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(body, 64 * 1024) {
             Ok(v) => v,
             Err(e) => e.output,
@@ -191,7 +190,6 @@ fn version_names(path: &Path) -> (Option<String>, Option<String>) {
         let ok = unsafe { VerQueryValueW(data.as_ptr().cast(), sub.as_ptr(), &mut ptr, &mut len) };
         (ok != 0 && !ptr.is_null() && len > 0).then_some((ptr as *const u16, len))
     };
-    // The languages it has (pairs of u16), then the usual ones.
     let mut langs: Vec<String> = Vec::new();
     if let Some((ptr, bytes)) = query(r"\VarFileInfo\Translation") {
         let pairs = unsafe { std::slice::from_raw_parts(ptr, (bytes / 2) as usize) };
@@ -209,7 +207,6 @@ fn version_names(path: &Path) -> (Option<String>, Option<String>) {
     (text("ProductName"), text("FileDescription"))
 }
 
-/// Each folder's title, and when its manifest was written.
 type Titles = HashMap<PathBuf, (Option<SystemTime>, String)>;
 
 static TITLES: Mutex<Option<Titles>> = Mutex::new(None);

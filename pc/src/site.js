@@ -1,8 +1,4 @@
-// A service's own player, where it has one we know by name (crate::page), in the page's own world:
-// Netflix's (its page errors when its video's time is set directly), Peacock's (Sky's player on its
-// video), Disney+'s (on its player element) and Hulu's (on its film), as Firefox's Picture-in-Picture
-// wrappers and TesFlix reach them; Netflix's caption tracks too. Never searched for: a player that
-// isn't where it should be is none (null), and the video itself is used. Times in seconds.
+// Netflix's page errors when its video's currentTime is set directly.
 (app, verb, arg) => {
   const netflix = () => {
     const api = globalThis.netflix.appContext.state.playerApp.getAPI().videoPlayer;

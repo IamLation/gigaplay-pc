@@ -21,8 +21,7 @@ pub const ON_SCREEN_KEYBOARD: [u16; 3] = [VK_LCONTROL, VK_LWIN, VK_KEY_O];
 const MAX_BACK: u32 = 500;
 const MAX_TEXT: usize = 2000;
 
-/// Keys a phone may press, never the Windows key: Backspace, Tab, Enter, Esc, Space to the
-/// arrows, Delete, 0-9, A-Z, F1-F12, Shift, Ctrl, Alt. The media server checks the same list.
+/// Never the Windows key. The media server checks the same list.
 pub fn phone_key(vk: u16) -> bool {
     matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x70..=0x7B | VK_LSHIFT | VK_LCONTROL | VK_LMENU)
 }
@@ -56,7 +55,6 @@ pub fn press(stream: &mut MoonlightStream, keys: &[u16]) {
     }
 }
 
-/// `back` Backspaces, then the text. What's typed is never logged.
 pub fn type_text(stream: &mut MoonlightStream, back: u32, text: &str) {
     for _ in 0..back.min(MAX_BACK) {
         press(stream, &[VK_BACK]);
