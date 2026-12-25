@@ -40,7 +40,11 @@ pub fn wide(text: impl AsRef<OsStr>) -> Vec<u16> {
 pub fn replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
     let moved = unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) };
-    if moved == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    if moved != 0 {
+        return Ok(());
+    }
+    // Refused while anybody has `to` open (an antivirus). The standard library then asks for the move that isn't.
+    std::fs::rename(from, to)
 }
 
 pub fn utf16(bytes: &[u8]) -> String {

@@ -128,7 +128,8 @@ impl Keeper {
             if failures >= self.tries
                 && let Some(Trial { before, .. }) = &trial
             {
-                match crate::win::replace(before, &self.program) {
+                // The icon in the tray can run from it already.
+                match swap(before, &self.program, &self.dated()) {
                     Ok(()) => {
                         warn!("the update doesn't work here: the program before it is back");
                         trial = None;
@@ -232,11 +233,15 @@ impl Keeper {
         let _ = fs::remove_file(&old);
         if old.exists() {
             // This process still runs from it.
-            old = self.program.with_file_name(format!("{OLD}.{}.exe", crate::win::now_secs()));
+            old = self.dated();
         }
         swap(&self.program.with_file_name(NEW), &self.program, &old).context("put the new program in place")?;
         info!("the new program is in place");
         Ok(old)
+    }
+
+    fn dated(&self) -> PathBuf {
+        self.program.with_file_name(format!("{OLD}.{}.exe", crate::win::now_secs()))
     }
 
     fn remove_old(&self) {
@@ -307,7 +312,7 @@ pub fn obey(stop: watch::Sender<bool>) {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::mpsc, thread::JoinHandle};
+    use std::{os::windows::fs::OpenOptionsExt, sync::mpsc, thread::JoinHandle};
 
     use super::*;
 
@@ -478,8 +483,21 @@ mod tests {
     }
 
     #[test]
+    fn an_update_that_somebody_runs_is_taken_back_too() {
+        let stage = stage("run", &updates(""), |dir| next_version(&dir.join("next.exe")));
+        stage.until("the new one runs", |s| s.starts() == 2 && s.runs_next_version());
+        // As the icon in the tray does.
+        let mut tray = Command::new(stage.dir.join("gigaplay-pc.exe")).arg("/d").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        stage.until("the old one runs again", |s| s.starts() == 3);
+        assert!(!stage.runs_next_version());
+        assert!(tray.try_wait().unwrap().is_none(), "and so does the tray's");
+        drop(tray.stdin.take());
+        tray.wait().unwrap();
+        assert_eq!(stage.stop(), End::Stopped);
+    }
+
+    #[test]
     fn an_update_held_for_a_moment_starts_when_it_can() {
-        use std::os::windows::fs::OpenOptionsExt;
         let mut held = None;
         let stage = stage("held", &updates(""), |dir| {
             let next = dir.join("next.exe");
@@ -522,5 +540,27 @@ mod tests {
         running.kill().unwrap();
         running.wait().unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_running_program_that_is_held_open_is_replaced_too() {
+        // As an antivirus does, for as long as it likes: the others may read and move it, or all (FILE_SHARE_*).
+        for others_may in [4 | 1, 4 | 2 | 1] {
+            let dir = std::env::temp_dir().join(format!("gigaplay-held-{}-{others_may}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let [new, exe, old] = ["new.exe", "program.exe", "old.exe"].map(|name| dir.join(name));
+            copy_of("PING.EXE", &exe);
+            fs::write(&new, "the new one").unwrap();
+            let mut running = Command::new(&exe).args(["-n", "30", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+            let held = fs::OpenOptions::new().read(true).share_mode(others_may).open(&exe).unwrap();
+            swap(&new, &exe, &old).unwrap();
+            assert_eq!(fs::read(&exe).unwrap(), b"the new one");
+            assert!(!new.exists() && fs::metadata(&old).unwrap().len() > 1000);
+            assert!(running.try_wait().unwrap().is_none(), "still running");
+            drop(held);
+            running.kill().unwrap();
+            running.wait().unwrap();
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 }

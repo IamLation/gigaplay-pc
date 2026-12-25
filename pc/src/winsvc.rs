@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use windows_service::{
     define_windows_service,
     service::{
@@ -21,6 +21,7 @@ use crate::keeper::{End, Event, Keeper};
 pub const NAME: &str = "GigaplayPC";
 const DISPLAY_NAME: &str = "Gigaplay for PC";
 const DESCRIPTION: &str = "Lets Gigaplay in your car play games from this PC.";
+const STARTS_WITHIN: Duration = Duration::from_secs(20);
 
 define_windows_service!(ffi_service_main, service_main);
 
@@ -142,7 +143,15 @@ pub fn restart() -> Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START | ServiceAccess::STOP)?;
     stop(&service)?;
-    service.start::<&OsStr>(&[]).context("start the service")?;
+    // An antivirus can hold, or take away for a moment, a program it has never seen.
+    let since = Instant::now();
+    while let Err(err) = service.start::<&OsStr>(&[]) {
+        if since.elapsed() >= STARTS_WITHIN {
+            return Err(err).context("Windows couldn't start Gigaplay. If you have an antivirus, allow Gigaplay there, then try again");
+        }
+        warn!("the service doesn't start yet: {err}");
+        std::thread::sleep(Duration::from_secs(1));
+    }
     info!("service started");
     Ok(())
 }
@@ -153,7 +162,7 @@ pub fn stop_if_running() {
     if let Ok(service) = manager.open_service(NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)
         && let Err(err) = stop(&service)
     {
-        tracing::warn!("{err:#}");
+        warn!("{err:#}");
     }
 }
 
