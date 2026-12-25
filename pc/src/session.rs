@@ -219,6 +219,8 @@ const STILL_AFTER: u64 = 6;
 /// Points to a byte: Sunshine's black keyframe has more of them, one of a real picture fewer.
 const BLACK: usize = 256;
 const NO_SCREEN: &str = "No screen is on";
+const SIGNED_OUT: &str = "Nobody is signed in to Windows";
+pub const NO_CHROME: &str = "Chrome isn't installed on your PC";
 
 fn restartable(app: &str) -> bool {
     matches!(app, "Steam Big Picture" | "Desktop")
@@ -418,6 +420,15 @@ pub fn end_from_pc(state: State, why: &'static str) {
     }
     GENERATION.fetch_add(1, Ordering::SeqCst);
     tokio::spawn(async move { quit_app(&state, Quit::KeepTrying).await });
+}
+
+/// Why the stream that is about to end by itself does.
+pub fn explain(why: &'static str) {
+    if let Ok(current) = CURRENT.lock()
+        && let Some(mut reason) = current.as_ref().and_then(|c| c.why.lock().ok())
+    {
+        reason.get_or_insert(why);
+    }
 }
 
 pub fn lock_out() {
@@ -643,7 +654,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
                         break Ok(());
                     }
                     Ok(Outcome::NoScreen) if !*stop.borrow() => {
-                        send_json(&out, &end_message(NO_SCREEN));
+                        send_json(&out, &end_message(if crate::win::signed_out() { SIGNED_OUT } else { NO_SCREEN }));
                         break Ok(());
                     }
                     Ok(Outcome::CloseGame) if !*stop.borrow() => {
@@ -675,7 +686,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
             }
             Err(err) => {
                 held.failed();
-                send_json(&out, &json!({ "t": "end", "reason": format!("{err:#}") }));
+                send_json(&out, &if crate::win::signed_out() { end_message(SIGNED_OUT) } else { json!({ "t": "end", "reason": format!("{err:#}") }) });
                 break Err(err);
             }
         }
@@ -1968,6 +1979,22 @@ mod tests {
         let (stop, stopped) = watch::channel(false);
         *CURRENT.lock().unwrap() = Some(Current { id: "the PIN's".into(), stop, quit: Arc::default(), why: Arc::default() });
         stopped
+    }
+
+    #[test]
+    fn a_stream_that_is_about_to_end_can_say_why() {
+        let _alone = state::alone();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        explain(NO_CHROME); // no stream: nothing to say it to
+        let stopped = playing_now();
+        assert!(runtime.block_on(crate::local::answer(r#"{"ask":"no_chrome"}"#)).error.is_none());
+        assert!(!*stopped.borrow(), "Sunshine ends it");
+        let why = || CURRENT.lock().unwrap().as_ref().and_then(|c| *c.why.lock().unwrap());
+        assert_eq!(why(), Some(NO_CHROME));
+        end_current(TURNED_OFF, false);
+        explain(NO_CHROME);
+        assert_eq!(why(), Some(TURNED_OFF), "what someone did comes first");
+        CURRENT.lock().unwrap().take();
     }
 
     #[test]

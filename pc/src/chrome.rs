@@ -21,6 +21,10 @@ pub fn open(args: &[String]) -> Result<()> {
     if !fit(url) {
         bail!("not an https address");
     }
+    if !installed() {
+        // The stream ends with this process: the car should hear why.
+        let _ = crate::local::ask(crate::local::Ask::NoChrome);
+    }
     let (chrome, profile) = ready()?;
     end_check();
     quit(&profile);

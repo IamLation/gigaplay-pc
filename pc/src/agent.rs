@@ -232,7 +232,6 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
     if let Err(err) = state::take_over() {
         warn!("{err:#}");
     }
-    update::cleanup();
     if let Err(err) = crate::install::write_notices() {
         warn!("{err:#}");
     }
@@ -316,6 +315,7 @@ async fn connect(state: &State) -> Result<()> {
     let hello = hello(state, device_id, device_key, crate::awake::wanted());
     let (mut ws_tx, mut ws_rx) = open_line(&state.server(), "/pc/agent", &hello, CONNECT_WITHIN).await?.split();
     info!("connected to the media server");
+    crate::keeper::say(crate::keeper::CONNECTED);
 
     let (out, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<Message>();
     let writer = tokio::spawn(async move {

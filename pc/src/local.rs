@@ -39,6 +39,7 @@ pub enum Ask {
     Logs,
     InstallUpdate,
     Measured,
+    NoChrome,
     Pin,
     NoPin,
     PinForgotten,
@@ -234,6 +235,10 @@ pub async fn answer(line: &str) -> Status {
             } else {
                 info!("measured {found}");
             }
+        }
+        Ask::NoChrome => {
+            warn!("Chrome isn't installed");
+            session::explain(session::NO_CHROME);
         }
         Ask::Code => {
             return match code(|| async { crate::api::code(&Link::load()?).await }).await {

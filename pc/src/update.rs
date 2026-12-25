@@ -1,6 +1,5 @@
 use std::{
     fs,
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
@@ -9,6 +8,8 @@ use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tracing::info;
+
+use crate::keeper;
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct UpdateInfo {
@@ -34,17 +35,6 @@ pub fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn cleanup() {
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some(dir) = exe.parent() else { return };
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name == "gigaplay-pc.new.exe" || (name.starts_with("gigaplay-pc.old") && name.ends_with(".exe")) {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
-}
-
 const RELEASES: &str = "https://github.com/IamLation/gigaplay-pc/releases/download";
 
 pub const MANUAL: &str = "manual-updates";
@@ -53,6 +43,7 @@ static OFFERED: std::sync::Mutex<Option<UpdateInfo>> = std::sync::Mutex::new(Non
 
 const AGAIN_AFTER: Duration = Duration::from_secs(3 * 3600);
 const STREAM_AT_MOST: Duration = Duration::from_secs(12 * 3600);
+const TRIED_WITHIN: Duration = Duration::from_secs(5 * 60);
 
 pub fn note_offered(info: UpdateInfo) {
     if let Ok(mut offered) = OFFERED.lock() {
@@ -144,60 +135,22 @@ async fn apply() -> Result<()> {
     let hash = sha256(&bytes);
     ensure!(hash == want, "the download doesn't match the release ({hash})");
 
+    let new = crate::app::installed_program().context("where the program is")?.with_file_name(keeper::NEW);
+    crate::state::write_new(&new, &bytes)?;
+    // An antivirus can hold a program it has never seen; this one goes on meanwhile.
+    tokio::task::spawn_blocking(move || crate::win::runs(std::process::Command::new(new).arg("version"), TRIED_WITHIN)).await?.context("the new program")?;
+
     // A stream can have started meanwhile.
     stream_over().await;
 
-    let exe = std::env::current_exe()?;
-    let new = exe.with_file_name("gigaplay-pc.new.exe");
-    let mut old = exe.with_file_name("gigaplay-pc.old.exe");
-    crate::state::write_new(&new, &bytes)?;
-    let _ = fs::remove_file(&old);
-    if old.exists() {
-        old = exe.with_file_name(format!("gigaplay-pc.old.{}.exe", crate::win::now_secs()));
-    }
-    swap(&new, &exe, &old).context("put the new program in place")?;
-
     let _ = fs::write(attempt_file(), format!("{} {}", info.v, crate::win::now_secs()));
-    info!(version = %info.v, "updated; restarting");
-    std::process::exit(3);
-}
-
-/// Windows replaces a running program in one move only if it has a second name.
-fn swap(new: &Path, exe: &Path, old: &Path) -> std::io::Result<()> {
-    if fs::hard_link(exe, old).is_err() {
-        fs::rename(exe, old)?;
-    }
-    crate::win::replace(new, exe).inspect_err(|_| {
-        if !exe.exists() {
-            let _ = fs::rename(old, exe);
-        }
-    })
+    info!(version = %info.v, "downloaded; the service puts it in place");
+    keeper::leave_for(keeper::UPDATE);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_running_program_is_replaced_and_goes_on() {
-        let dir = std::env::temp_dir().join(format!("gigaplay-swap-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let [new, exe, old] = ["new.exe", "program.exe", "old.exe"].map(|name| dir.join(name));
-        let ping = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join(r"System32\PING.EXE");
-        fs::copy(ping, &exe).unwrap();
-        fs::write(&new, "the new one").unwrap();
-        let mut running = std::process::Command::new(&exe).args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-        swap(&new, &exe, &old).unwrap();
-        assert_eq!(fs::read(&exe).unwrap(), b"the new one");
-        assert!(!new.exists() && fs::metadata(&old).unwrap().len() > 1000);
-        assert!(running.try_wait().unwrap().is_none(), "still running");
-
-        assert!(swap(&new, &exe, &dir.join("older.exe")).is_err(), "no new one");
-        assert_eq!(fs::read(&exe).unwrap(), b"the new one", "what is there stays");
-        running.kill().unwrap();
-        running.wait().unwrap();
-        fs::remove_dir_all(&dir).unwrap();
-    }
 
     #[test]
     fn only_newer_releases() {

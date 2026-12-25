@@ -167,7 +167,7 @@ async fn stop_if_idle(release: u64, before: Option<usage::Look>) {
     }
     if crate::setup::restart_for_own_sid() {
         info!("restarting with the service's own SID");
-        std::process::exit(3);
+        crate::keeper::leave_for(crate::keeper::NEW_SERVICE);
     }
 }
 

@@ -133,7 +133,33 @@ jobs:
           $log
           if ($status -ne 'Running') { throw "the service is $status 20 s after its start" }
           if (-not ($log -match 'Gigaplay for PC started')) { throw 'the service never logged that it started' }
-          Stop-Service GigaplayPC
+          if (-not ($log -match 'the agent answers')) { throw 'the service never heard its agent' }
+
+      - name: The service keeps its agent running
+        shell: pwsh
+        run: |
+          $exe = Join-Path $PWD 'checks\gigaplay-pc.exe'
+          function Agent { Get-CimInstance Win32_Process -Filter "Name='gigaplay-pc.exe'" | Where-Object CommandLine -match ' agent$' }
+          function Until($seconds, $what, $holds) {
+            $end = (Get-Date).AddSeconds($seconds)
+            while (-not (& $holds)) { if ((Get-Date) -gt $end) { throw $what }; Start-Sleep -Milliseconds 250 }
+          }
+          $first = (Agent).ProcessId
+          Stop-Process -Id $first -Force
+          Until 15 'no new agent after the first one ended' { $now = Agent; $now -and $now.ProcessId -ne $first }
+
+          # The program can't be opened for a while, as when an antivirus looks at an update.
+          $held = [IO.File]::Open($exe, 'Open', 'Read', 'Delete')
+          Stop-Process -Id (Agent).ProcessId -Force
+          Start-Sleep -Seconds 45
+          if (Agent) { throw 'the program was held and still started' }
+          if ((Get-Service GigaplayPC).Status -ne 'Running') { throw 'the service gave up' }
+          $held.Close()
+          Until 65 'no agent once the program could be opened again' { Agent }
+
+          $took = Measure-Command { Stop-Service GigaplayPC }
+          if (Agent) { throw 'the agent outlived its service' }
+          if ($took.TotalSeconds -gt 8) { throw "the agent took $($took.TotalSeconds) s to stop" }
 
   release:
     name: Release

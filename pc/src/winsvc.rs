@@ -16,6 +16,8 @@ use windows_service::{
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 
+use crate::keeper::{End, Event, Keeper};
+
 pub const NAME: &str = "GigaplayPC";
 const DISPLAY_NAME: &str = "Gigaplay for PC";
 const DESCRIPTION: &str = "Lets Gigaplay in your car play games from this PC.";
@@ -33,18 +35,18 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn run_service() -> Result<()> {
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let (send, events) = std::sync::mpsc::channel();
+    let tell = send.clone();
     let handler = move |control: ServiceControl| match control {
         ServiceControl::Stop | ServiceControl::Shutdown => {
-            let _ = stop_tx.send(true);
+            let _ = tell.send(Event::Stop);
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         ServiceControl::PowerEvent(PowerEventParam::Suspend) => {
-            if crate::agent::tell_server(&crate::agent::sleep_message()) {
-                info!("going to sleep: told the media server");
-                std::thread::sleep(Duration::from_millis(500));
-            }
+            // Windows waits for this answer: time for the agent to tell the media server.
+            let _ = tell.send(Event::Sleep);
+            std::thread::sleep(Duration::from_millis(500));
             ServiceControlHandlerResult::NoError
         }
         ServiceControl::PowerEvent(_) => ServiceControlHandlerResult::NoError,
@@ -64,7 +66,12 @@ fn run_service() -> Result<()> {
     };
 
     report(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN | ServiceControlAccept::POWER_EVENT)?;
-    crate::run_agent(stop_rx);
+    let program = crate::app::installed_program().context("where the program is")?;
+    if Keeper::new(program).keep(&send, &events) == End::NewService {
+        info!("starting anew with the service's own SID");
+        // Windows starts a service again that ends without a word.
+        std::process::exit(1);
+    }
     report(ServiceState::Stopped, ServiceControlAccept::empty())?;
     Ok(())
 }

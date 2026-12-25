@@ -1,22 +1,26 @@
 use std::{
     ffi::OsStr,
-    os::windows::{ffi::OsStrExt, process::CommandExt},
+    os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, OwnedHandle},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use windows_sys::{
     Win32::{
-        Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HWND, INVALID_HANDLE_VALUE, LPARAM},
+        Foundation::{BOOL, CloseHandle, ERROR_SUCCESS, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, LPARAM, SetHandleInformation},
         System::{
             Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
             Registry::{
                 HKEY, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_ROUTINE_FLAGS, REG_SZ, REG_VALUE_TYPE, RRF_RT_ANY, RRF_RT_REG_BINARY, RRF_RT_REG_DWORD,
                 RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetValueExW,
             },
-            Threading::CREATE_NO_WINDOW,
+            Threading::{CREATE_NO_WINDOW, INFINITE, WaitForSingleObject},
         },
         UI::{
             Shell::{
@@ -46,6 +50,30 @@ pub fn utf16(bytes: &[u8]) -> String {
 
 pub fn hidden(command: &mut Command) -> &mut Command {
     command.creation_flags(CREATE_NO_WINDOW)
+}
+
+/// Runs it, hidden, to its good end.
+pub fn runs(command: &mut Command, within: Duration) -> Result<()> {
+    let mut process = hidden(command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).spawn().context("doesn't start")?;
+    let started = Instant::now();
+    while started.elapsed() < within {
+        if let Some(status) = process.try_wait()? {
+            ensure!(status.success(), "ends with {status}");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = process.kill();
+    bail!("doesn't end")
+}
+
+/// No process started from here on gets this one's end of the pipe.
+pub fn keep_to_ourselves(pipe: &impl AsRawHandle) {
+    unsafe { SetHandleInformation(pipe.as_raw_handle(), HANDLE_FLAG_INHERIT, 0) };
+}
+
+pub fn wait_for(process: &OwnedHandle) {
+    unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) };
 }
 
 pub fn now_secs() -> u64 {
@@ -137,6 +165,22 @@ pub fn processes() -> Vec<(u32, String)> {
         CloseHandle(snapshot);
     }
     found
+}
+
+/// Nobody is signed in at the PC itself: Sunshine can't start anything then. Not so while Windows doesn't say.
+pub fn signed_out() -> bool {
+    use windows_sys::Win32::System::RemoteDesktop::{
+        WTS_CURRENT_SERVER_HANDLE, WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW, WTSUserName,
+    };
+    let (mut name, mut bytes) = (std::ptr::null_mut(), 0);
+    unsafe {
+        if WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTSGetActiveConsoleSessionId(), WTSUserName, &mut name, &mut bytes) == 0 || name.is_null() {
+            return false;
+        }
+        let nobody = *name == 0;
+        WTSFreeMemory(name.cast());
+        nobody
+    }
 }
 
 pub fn each_window(mut each: impl FnMut(HWND) -> bool) {

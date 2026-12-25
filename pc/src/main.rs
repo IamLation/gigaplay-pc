@@ -16,6 +16,7 @@ mod egstore;
 mod frame;
 mod games;
 mod install;
+mod keeper;
 mod keys;
 mod latency;
 mod loader;
@@ -61,6 +62,12 @@ fn main() {
         "install" => install::as_admin(&args, ui::Mode::Install),
         "uninstall-ui" => install::as_admin(&args, ui::Mode::Uninstall),
         "service" => winsvc::dispatch(),
+        "agent" => {
+            let (tell, stop) = watch::channel(false);
+            keeper::obey(tell);
+            run_agent(stop);
+            Ok(())
+        }
         "run" => {
             let (keep, stop) = watch::channel(false);
             run_agent(stop);
