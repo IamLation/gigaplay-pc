@@ -47,6 +47,8 @@ use crate::{
     closer, keys,
     latency::{Backlog, Latency},
     local::Stream,
+    screenpipe::{self, Heard, What},
+    showing::{Coming, Do, Id, Pick, Showing},
     state::{self, State},
     sunshine,
 };
@@ -177,6 +179,17 @@ impl Adapt {
         Some(self.max)
     }
 
+    /// A change can wait for minutes before it shows.
+    fn shows(&mut self, now: Instant) {
+        (self.changed_at, self.calm_since) = (now, now);
+        self.trial = self.trial.map(|(_, from)| (now, from));
+    }
+
+    fn stays(&mut self, kbps: u32, now: Instant) {
+        self.set(kbps, now);
+        self.trial = None;
+    }
+
     fn down(&mut self, now: Instant) -> Option<u32> {
         let next = LADDER.iter().copied().find(|&k| k < self.kbps)?;
         self.set(next, now);
@@ -196,11 +209,16 @@ enum Outcome {
     Quality(u32),
     CloseGame,
     NoPicture,
+    NoScreen,
 }
 
 /// Sunshine can send sound and no picture at all; a new stream of the same app brings it.
 const NO_PICTURE: Duration = Duration::from_secs(6);
 const PICTURE_TRIES: u32 = 2;
+const STILL_AFTER: u64 = 6;
+/// Points to a byte: Sunshine's black keyframe has more of them, one of a real picture fewer.
+const BLACK: usize = 256;
+const NO_SCREEN: &str = "No screen is on";
 
 fn restartable(app: &str) -> bool {
     matches!(app, "Steam Big Picture" | "Desktop")
@@ -598,7 +616,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
         let connected = hearing(&params.s, &mut ws_rx, &mut early, connecting).await;
         tries = 4;
         match connected {
-            Ok(Started { stream, mut ready, app }) => {
+            Ok(Started { stream, mut ready, app, shown }) => {
                 ready["kbps"] = json!(adapt.kbps);
                 info!(%ready, "stream started");
                 held.played();
@@ -607,7 +625,7 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
                 page.get_or_insert_with(|| crate::pagepipe::car_on(&out));
                 let before = futures_util::stream::iter(std::mem::take(&mut early).into_iter().map(Ok));
                 let mut car = before.chain(&mut ws_rx);
-                let outcome = relay(stream, &out, &mut car, &mut stop, &quit, &mut adapt, restartable(&app), &attempt, &state).await;
+                let outcome = relay(stream, shown, &out, &mut car, &mut stop, &quit, &mut adapt, restartable(&app), &attempt, &state).await;
                 drop(car);
                 match outcome {
                     Ok(Outcome::Quality(kbps)) if !*stop.borrow() => {
@@ -622,6 +640,10 @@ async fn run(params: StartParams, state: State, mut stop: watch::Receiver<bool>,
                         }
                         held.failed();
                         send_json(&out, &json!({ "t": "end", "reason": "Your PC isn't sending a picture. Try again." }));
+                        break Ok(());
+                    }
+                    Ok(Outcome::NoScreen) if !*stop.borrow() => {
+                        send_json(&out, &end_message(NO_SCREEN));
                         break Ok(());
                     }
                     Ok(Outcome::CloseGame) if !*stop.borrow() => {
@@ -669,6 +691,7 @@ struct Started {
     stream: MoonlightStream,
     ready: Value,
     app: String,
+    shown: Option<sunshine::Shown>,
 }
 
 const START_WITHIN: Duration = Duration::from_secs(90);
@@ -713,11 +736,13 @@ async fn connect_stream(params: &StartParams, state: &State, stop: Option<&watch
     if running != app.id.0 {
         closer::mark_start();
         crate::games::note_started(&app.title);
+        screenpipe::pick(Pick::None);
     }
 
     let mut settings = stream_settings(params, picture_only);
     settings.adjust_for_server(host.version().await?, &host.gfe_version().await?, host.server_codec_mode_support().await?)?;
     info!(?settings, app = %app.title, "starting stream");
+    let shown = sunshine::shown();
     let keys = (AesKey::new_random(&RustCryptoBackend)?, AesIv::new_random(&RustCryptoBackend)?);
     let starting = host.start_stream(AppId(app.id.0), &settings, keys.0, keys.1, MoonlightStreamSetup::launch_query_parameters());
     let asked = Instant::now();
@@ -749,7 +774,7 @@ async fn connect_stream(params: &StartParams, state: &State, stop: Option<&watch
             "mapping": audio.mapping.to_vec(),
         },
     });
-    Ok(Started { stream, ready, app: app.title.clone() })
+    Ok(Started { stream, ready, app: app.title.clone(), shown })
 }
 
 fn stream_settings(params: &StartParams, picture_only: bool) -> MoonlightStreamSettings {
@@ -807,6 +832,12 @@ enum FromCar {
     Keys { vk: Vec<u16> },
     #[serde(rename = "page")]
     Page,
+    #[serde(rename = "screen")]
+    Screen { id: Id },
+    #[serde(rename = "screen_pics")]
+    ScreenPics,
+    #[serde(rename = "screens_follow")]
+    ScreensFollow,
     #[serde(other)]
     Other,
 }
@@ -929,6 +960,7 @@ struct Feeds {
     alt: Option<Feed>,
     switch: Option<Switch>,
     switch_since: Instant,
+    coming: Coming,
     retiring: Option<(Feed, Instant)>,
 }
 
@@ -955,6 +987,35 @@ impl Feeds {
         }
     }
 
+    fn dark(&self) -> bool {
+        self.switch.is_some() && self.coming.dark()
+    }
+
+    fn light(&mut self, now: Instant) -> bool {
+        if !self.dark() {
+            return false;
+        }
+        let coming = if matches!(self.switch, Some(Switch::ToMain)) { Src::Main } else { Src::Next };
+        if let Some(stream) = self.of(coming) {
+            let _ = stream.send_raw(ControlPacket::RequestIdr);
+        }
+        self.coming.compare(now)
+    }
+
+    fn free(&self, now: Instant) -> bool {
+        self.switch.is_none() && !self.coming.rests(now)
+    }
+
+    fn give_up(&mut self, now: Instant) -> Option<u32> {
+        if !self.dark() || !self.coming.over(now) {
+            return None;
+        }
+        if let Some(Switch::Waiting(feed)) = self.switch.take() {
+            self.retire(*feed, now);
+        }
+        Some(self.picture_kbps())
+    }
+
     fn retire(&mut self, mut feed: Feed, now: Instant) {
         let _ = feed.stream.disconnect();
         self.retiring = Some((feed, now));
@@ -964,6 +1025,7 @@ impl Feeds {
         info!(kbps, "the car's connection: switching quality");
         send_json(out, &json!({ "t": "quality", "kbps": kbps, "seamless": true }));
         self.switch_since = Instant::now();
+        self.coming = Coming::default();
         if kbps == self.main.kbps {
             if self.alt.is_some() {
                 self.switch = Some(Switch::ToMain);
@@ -1004,6 +1066,7 @@ impl Feeds {
 #[allow(clippy::too_many_arguments)]
 async fn relay<S>(
     stream: MoonlightStream,
+    before: Option<sunshine::Shown>,
     out: &UnboundedSender<Message>,
     ws_rx: &mut S,
     stop: &mut watch::Receiver<bool>,
@@ -1028,21 +1091,29 @@ where
     let mut latency = Latency::default();
 
     let start = Instant::now();
-    let mut feeds = Feeds { main: Feed { stream, kbps: adapt.kbps }, alt: None, switch: None, switch_since: start, retiring: None };
+    let mut feeds = Feeds { main: Feed { stream, kbps: adapt.kbps }, alt: None, switch: None, switch_since: start, coming: Coming::default(), retiring: None };
     let mut gate = Gate::new(start);
     let mut stopped = false;
     let mut stopped_at: Option<Instant> = None;
     let mut connected = [false; 4];
-    // From the start: a game started without a controller may never notice one.
-    let pad_type = controller_for(params.app.as_deref().unwrap_or("Steam Big Picture"));
-    pad_arrival(&mut feeds.main.stream, 0, &mut connected, pad_type);
+    let app = params.app.as_deref().unwrap_or("Steam Big Picture");
+    let pad_type = controller_for(app);
+    let desktop = app == "Desktop";
+    // A game started without a controller may never notice one.
+    let pad_at_start = !desktop && !crate::games::is_site(app);
     let mut frames: u64 = 0;
     let mut pictured = false;
     let mut change: Option<u32> = None;
     let mut close_game = false;
     let mut no_picture = false;
+    let mut no_screen = false;
+    let mut still = Still::default();
     let mut osk_check: Option<Instant> = None;
     let mut fingers = Fingers::default();
+    let mut showing = Showing::new(desktop, screenpipe::picked(), screenpipe::remembered(), before);
+    let mut helper = screenpipe::listen();
+    let mut sizing: Option<u32> = None;
+    let mut pictures: VecDeque<Vec<u8>> = VecDeque::new();
 
     macro_rules! stop_all {
         () => {{
@@ -1063,9 +1134,56 @@ where
             stop_all!();
         }};
     }
+    macro_rules! carry_out {
+        ($todo:expr) => {{
+            let mut todo = VecDeque::from($todo);
+            while let Some(each) = todo.pop_front() {
+                match each {
+                    Do::Lift => {
+                        for up in fingers.lift() {
+                            pointer(&mut feeds.main.stream, Some(up));
+                        }
+                    }
+                    Do::Show(id) => {
+                        sizing = screenpipe::ask(What::Show { id, w: params.w, h: params.h });
+                        if sizing.is_none() {
+                            todo.extend(showing.sized(Instant::now()));
+                        }
+                    }
+                    Do::Look => {
+                        screenpipe::ask(What::Look(true));
+                    }
+                    Do::Press(number) => keys::press(&mut feeds.main.stream, &keys::screen(number)),
+                    Do::Keyframe => {
+                        let _ = feeds.picture().send_raw(ControlPacket::RequestIdr);
+                    }
+                    Do::Tell(message) => send_json(out, &message),
+                    Do::Pick(pick) => screenpipe::pick(pick),
+                    Do::Remember(id) => {
+                        tokio::task::spawn_blocking(move || screenpipe::remember(id));
+                    }
+                    Do::NewStream => reconnect!(adapt.kbps),
+                    Do::NoScreen => {
+                        info!("the picture stands still and no screen is on");
+                        no_screen = true;
+                        stop_all!();
+                    }
+                }
+            }
+        }};
+    }
+    macro_rules! begin {
+        () => {{
+            let on = showing.screens().len();
+            let missing = on > 0 && sunshine::note().is_some_and(|note| note.screens > on);
+            let shown = if missing || on > 1 { sunshine::shown() } else { None };
+            carry_out!(showing.begin(shown, missing, Instant::now()));
+        }};
+    }
 
     loop {
         let now = Instant::now();
+        (showing.quality, showing.still) = (feeds.switch.is_some() && !feeds.dark(), still.told);
         latency.expire(now);
         for up in fingers.quiet(now) {
             pointer(&mut feeds.main.stream, Some(up));
@@ -1081,6 +1199,9 @@ where
         } else {
             if !feeds.main.stream.is_alive() {
                 break;
+            }
+            if pad_at_start && !connected[0] && showing.controller_may_arrive(now) {
+                pad_arrival(&mut feeds.main.stream, 0, &mut connected, pad_type);
             }
             if !pictured && now.duration_since(start) >= NO_PICTURE {
                 warn!("no picture from Sunshine in {} s", NO_PICTURE.as_secs());
@@ -1098,12 +1219,13 @@ where
                 let _ = feeds.main.stream.send_raw(ControlPacket::RequestIdr);
             }
             let waiting_died = matches!(feeds.switch, Some(Switch::Waiting(_))) && !feeds.waiting_alive();
-            if waiting_died || (feeds.switch.is_some() && now.duration_since(feeds.switch_since) >= SWITCH_TIMEOUT) {
+            if waiting_died || (feeds.switch.is_some() && !feeds.dark() && now.duration_since(feeds.switch_since) >= SWITCH_TIMEOUT) {
                 warn!(kbps = adapt.kbps, "the new stream didn't take over; reconnecting instead");
                 reconnect!(adapt.kbps);
                 continue;
             }
-            if feeds.switch.is_none()
+            if feeds.free(now)
+                && !showing.moving()
                 && gate.closed.is_some_and(|since| now.duration_since(since) >= LONG_HOLD)
                 && let Some(kbps) = adapt.on_long_hold(now)
             {
@@ -1166,13 +1288,40 @@ where
             }
             _ = ping_ticker.tick() => {
                 let _ = out.send(Message::binary(packet(PING, &latency.ping(Instant::now()))));
+                if !stopped {
+                    if showing.moving() && let Some(shown) = sunshine::shown() {
+                        carry_out!(showing.captured(shown, Instant::now()));
+                    }
+                    carry_out!(showing.tick(Instant::now()));
+                    if feeds.light(Instant::now()) {
+                        carry_out!(showing.doubt());
+                    }
+                    if !showing.moving()
+                        && let Some(kbps) = feeds.give_up(Instant::now())
+                    {
+                        info!(kbps, "nothing moves on the screen: the quality stays");
+                        adapt.stays(kbps, Instant::now());
+                        send_json(out, &json!({ "t": "quality", "kbps": kbps, "seamless": true }));
+                    }
+                    // One at a time, or the video would wait behind them.
+                    if latency.queued(Instant::now()) <= CAUGHT_UP && let Some(picture) = pictures.pop_front() {
+                        let _ = out.send(Message::binary(picture));
+                    }
+                    if let Some(message) = still.tick(Instant::now()) {
+                        send_json(out, &message);
+                    }
+                }
                 None
             }
             _ = stats_ticker.tick() => {
                 let now = Instant::now();
-                if !stopped && feeds.switch.is_none() && gate.closed.is_none()
+                if !stopped && feeds.free(now) && gate.closed.is_none() && !showing.moving()
                     && let Some(kbps) = adapt.tick(now) {
                         feeds.plan(kbps, params, state, out);
+                    }
+                if !stopped && showing.unsure()
+                    && let Some(shown) = sunshine::shown() {
+                        carry_out!(showing.captured(shown, now));
                     }
                 let spread = latency.spread();
                 if osk_check.is_some_and(|at| now >= at) {
@@ -1214,6 +1363,23 @@ where
                 }));
                 None
             }
+            Some(heard) = helper.recv(), if !stopped => {
+                let late = showing.pictured() && showing.screens().is_empty();
+                carry_out!(match heard {
+                    Heard::Screens(screens) => showing.heard_screens(screens, Instant::now()),
+                    Heard::Done(n) if sizing == Some(n) => showing.sized(Instant::now()),
+                    Heard::Done(_) => Vec::new(),
+                    Heard::Game(id) => showing.game_on(id, Instant::now()),
+                    Heard::Picture(picture) => {
+                        pictures.push_back(picture);
+                        Vec::new()
+                    }
+                });
+                if late && !stopped && !showing.screens().is_empty() {
+                    begin!();
+                }
+                None
+            }
             changed = stop.changed(), if !stopped => {
                 if changed.is_err() || *stop.borrow() {
                     info!("asked to stop");
@@ -1232,8 +1398,13 @@ where
                 };
                 match message {
                     Message::Binary(data) => match data.first() {
-                        Some(&PAD) if data.len() >= 16 => pad(&mut feeds.main.stream, &data, &mut connected, pad_type),
+                        Some(&PAD) if data.len() >= 16 => {
+                            if connected[usize::from(data[1].min(3))] || showing.controller_may_arrive(Instant::now()) {
+                                pad(&mut feeds.main.stream, &data, &mut connected, pad_type);
+                            }
+                        }
                         Some(&PONG) => latency.pong(&data[1..], Instant::now()),
+                        Some(&(MOUSE_TO..=TOUCH)) if showing.moving() && !lets_go(&data) => {}
                         Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => pointer(&mut feeds.main.stream, mouse_event(&data)),
                         Some(&TOUCH) => pointer(&mut feeds.main.stream, fingers.touch(touch_event(&data), Instant::now())),
                         _ => {}
@@ -1272,6 +1443,16 @@ where
                             keys::press(&mut feeds.main.stream, &vk);
                         }
                         Ok(FromCar::Page) => crate::pagepipe::from_car(text.as_str()),
+                        Ok(FromCar::Screen { id }) => carry_out!(showing.tap(id, Instant::now())),
+                        Ok(FromCar::ScreensFollow) => {
+                            if showing.follow() {
+                                screenpipe::ask(What::Follow(true));
+                            }
+                        }
+                        Ok(FromCar::ScreenPics) => {
+                            pictures.clear();
+                            screenpipe::ask(What::Pics(showing.others()));
+                        }
                         _ => {}
                     },
                     Message::Close(_) => {
@@ -1306,7 +1487,9 @@ where
                 let keyframe = frame.metadata().frame_type == ServerFrameType::Idr;
                 let now = Instant::now();
                 let picture = if feeds.alt.is_some() { Src::Alt } else { Src::Main };
-                let takes_over = keyframe && matches!((&feeds.switch, src), (Some(Switch::Waiting(_)), Src::Next) | (Some(Switch::ToMain), Src::Main));
+                let empty = frame.raw().len() < (params.w * params.h) as usize / BLACK;
+                let comes = matches!((&feeds.switch, src), (Some(Switch::Waiting(_)), Src::Next) | (Some(Switch::ToMain), Src::Main));
+                let takes_over = comes && keyframe && !showing.moving() && feeds.coming.real(empty, showing.black(), now);
                 if takes_over {
                     let old = match feeds.switch.take() {
                         Some(Switch::Waiting(feed)) => feeds.alt.replace(*feed),
@@ -1317,10 +1500,31 @@ where
                     }
                     info!(kbps = feeds.picture_kbps(), took = ?now.duration_since(feeds.switch_since), "quality switched without a gap");
                     send_json(out, &json!({ "t": "switch", "kbps": feeds.picture_kbps() }));
+                    adapt.shows(now);
                     gate.opened = now;
                     gate.congested = None;
                 } else if src != picture {
                     continue;
+                }
+                if !keyframe {
+                    let kbps = feeds.picture_kbps();
+                    feeds.coming.drawn(frame.raw().len(), kbps, now);
+                }
+                if let Some(message) = still.picture(now) {
+                    send_json(out, &message);
+                }
+                if !showing.pictured() {
+                    begin!();
+                }
+                let held = showing.moving();
+                let (send, todo) = showing.frame(keyframe, empty, now);
+                carry_out!(todo);
+                if !send {
+                    continue;
+                }
+                if held {
+                    gate.opened = now;
+                    gate.congested = None;
                 }
                 match gate.frame(&mut latency, keyframe, now, feeds.picture_kbps()) {
                     Pass::Send => {
@@ -1332,7 +1536,7 @@ where
                         let _ = feeds.picture().send_raw(ControlPacket::RequestIdr);
                     }
                     Pass::Closed => {
-                        if feeds.switch.is_none()
+                        if feeds.free(now)
                             && let Some(kbps) = adapt.on_hold(now)
                         {
                             feeds.plan(kbps, params, state, out);
@@ -1346,9 +1550,37 @@ where
     Ok(match change {
         _ if close_game => Outcome::CloseGame,
         _ if no_picture => Outcome::NoPicture,
+        _ if no_screen => Outcome::NoScreen,
         Some(kbps) => Outcome::Quality(kbps),
         None => Outcome::Ended,
     })
+}
+
+#[derive(Default)]
+struct Still {
+    last: Option<Instant>,
+    told: bool,
+}
+
+impl Still {
+    fn secs(&self, now: Instant) -> u64 {
+        self.last.map_or(0, |last| now.duration_since(last).as_secs())
+    }
+
+    fn tick(&mut self, now: Instant) -> Option<Value> {
+        let secs = self.secs(now);
+        if self.told || secs < STILL_AFTER {
+            return None;
+        }
+        self.told = true;
+        Some(json!({ "t": "still", "s": secs }))
+    }
+
+    fn picture(&mut self, now: Instant) -> Option<Value> {
+        let secs = self.secs(now);
+        self.last = Some(now);
+        std::mem::take(&mut self.told).then(|| json!({ "t": "still", "s": secs, "back": true }))
+    }
 }
 
 fn controller_for(app: &str) -> ControllerType {
@@ -1412,6 +1644,10 @@ fn pointer(stream: &mut MoonlightStream, event: Option<ClientInputEvent>) {
     if let Err(err) = stream.send_input(event) {
         debug!("pointer: {err}");
     }
+}
+
+fn lets_go(data: &[u8]) -> bool {
+    matches!(data, [MOUSE_BUTTON, _, pressed, ..] if *pressed != 1)
 }
 
 fn mouse_event(data: &[u8]) -> Option<ClientInputEvent> {
@@ -1557,6 +1793,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tap_on_a_screen_is_read_to_the_letter() {
+        let read = |text: &str| serde_json::from_str::<FromCar>(text);
+        assert!(matches!(read(r#"{"t":"screen","id":"07be11d2"}"#), Ok(FromCar::Screen { id: Id(0x07be11d2) })));
+        assert!(matches!(read(r#"{"id":"07be11d2","later":1,"t":"screen"}"#), Ok(FromCar::Screen { .. })), "in any order, and more");
+        assert!(read(r#"{"t":"screen","id":"2"}"#).is_err());
+        assert!(matches!(read(r#"{"t":"screen_pics"}"#), Ok(FromCar::ScreenPics)));
+        assert!(matches!(read(r#"{"t":"screens_follow"}"#), Ok(FromCar::ScreensFollow)));
+    }
+
+    #[test]
+    fn during_a_switch_only_a_button_that_is_let_go_passes() {
+        assert!(lets_go(&[MOUSE_BUTTON, 1, 0]));
+        for not in [&[MOUSE_BUTTON, 1, 1][..], &[MOUSE_BUTTON, 1], &[MOUSE_TO, 0, 0, 0, 0, 0, 0, 0, 0], &[MOUSE_SCROLL, 0, 0], &[TOUCH, 2, 0, 0, 0, 0, 0]] {
+            assert!(!lets_go(not), "{not:?}");
+        }
+    }
+
+    #[test]
     fn the_cars_mouse_is_read_by_its_kind() {
         assert!(matches!(
             mouse_event(&[MOUSE_TO, 100, 0, 50, 0, 0x80, 0x07, 0x38, 0x04]),
@@ -1667,6 +1921,41 @@ mod tests {
         });
         let said: Vec<&str> = early.iter().map(|message| message.to_text().unwrap()).collect();
         assert_eq!(said, [r#"{"t":"pads"}"#, r#"{"t":"idr"}"#], "what the car said waits, in order");
+    }
+
+    #[test]
+    fn a_change_that_waited_is_on_trial_from_when_it_shows() {
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        let trial = |shows| {
+            let mut adapt = Adapt::new(7_000, 10_000);
+            assert_eq!(adapt.tick(at(25)), Some(10_000));
+            adapt.shows(at(shows));
+            adapt.on_hold(at(shows + 5))
+        };
+        assert_eq!((trial(26), trial(300)), (Some(7_000), Some(7_000)));
+        let mut adapt = Adapt::new(7_000, 10_000);
+        adapt.tick(at(25));
+        adapt.stays(7_000, at(45));
+        assert_eq!((adapt.on_hold(at(46)), adapt.tick(at(60)), adapt.tick(at(67))), (None, None, Some(10_000)), "one that never showed wasn't on trial");
+    }
+
+    #[test]
+    fn a_picture_that_stands_still_is_told_once_and_again_when_it_moves() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let mut still = Still::default();
+        assert_eq!(still.tick(at(60_000)), None, "no picture yet is another matter");
+        assert_eq!(still.picture(at(60_000)), None);
+        assert_eq!((still.tick(at(65_000)), still.told), (None, false));
+        assert_eq!(still.tick(at(65_990)), None);
+        assert_eq!(still.tick(at(66_050)), Some(read(r#"{"t":"still","s":6}"#)));
+        assert_eq!((still.tick(at(66_150)), still.tick(at(70_000)), still.told), (None, None, true), "once");
+        assert_eq!(still.picture(at(74_400)), Some(read(r#"{"t":"still","s":14,"back":true}"#)));
+        assert_eq!((still.picture(at(74_420)), still.tick(at(80_000)), still.told), (None, None, false));
+        assert!(still.tick(at(80_420)).is_some(), "the next time too");
+        assert_eq!(end_message(NO_SCREEN), read(r#"{"t":"end","reason":"No screen is on"}"#));
     }
 
     #[test]

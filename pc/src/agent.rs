@@ -241,12 +241,18 @@ pub async fn run(mut stop: watch::Receiver<bool>) {
     info!(version = VERSION, controller_driver = %crate::driver::service(), off = session::off(), "Gigaplay for PC started");
     tokio::spawn(crate::local::serve(stop.clone()));
     tokio::spawn(crate::pagepipe::serve(stop.clone()));
+    tokio::spawn(crate::screenpipe::serve(stop.clone()));
     if let Ok(state) = State::load() {
         tokio::spawn(async move {
             if session::active() {
                 return;
             }
             if crate::demand::controlled() && !crate::demand::running() {
+                if sunshine::putting_back()
+                    && let Err(err) = crate::demand::hold(&state, crate::demand::AFTER_ERRAND).await
+                {
+                    warn!("Sunshine, for a screen that isn't back at its own size: {err:#}");
+                }
                 session::adopt_left_running(&state).await;
                 return;
             }

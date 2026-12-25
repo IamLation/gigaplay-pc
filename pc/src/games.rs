@@ -404,6 +404,14 @@ pub fn reads_playstation(app: &str) -> bool {
         || steam::games().iter().any(|g| g.name == app || format!("{} (Steam)", g.name) == app)
 }
 
+pub fn is_site(app: &str) -> bool {
+    kept().is_some_and(|list| listed_site(&list, app))
+}
+
+fn listed_site(list: &[Value], app: &str) -> bool {
+    list.iter().any(|each| each["name"] == app && each["kind"] == "app")
+}
+
 pub fn this_program() -> String {
     let exe = std::env::current_exe().unwrap_or_else(|_| crate::install::install_dir().join(crate::install::EXE));
     format!("\"{}\"", exe.display())
@@ -611,6 +619,9 @@ mod tests {
         assert!(kept_in(&dir).is_none(), "nothing kept yet");
         fs::write(dir.join(KEPT), r#"[{"name":"Steam Big Picture","label":"Steam","kind":"steam"}]"#).unwrap();
         assert_eq!(kept_in(&dir).unwrap()[0]["label"], "Steam");
+        fs::write(dir.join(KEPT), r#"[{"name":"Netflix","label":"Netflix","kind":"app"},{"name":"Hades","label":"Hades","kind":"steam-game"}]"#).unwrap();
+        let list = kept_in(&dir).unwrap();
+        assert_eq!(["Netflix", "Hades", "Hulu"].map(|app| listed_site(&list, app)), [true, false, false]);
         fs::write(dir.join(KEPT), r#"[{"label":"no name"}]"#).unwrap();
         assert!(kept_in(&dir).is_none(), "a game without its name can't be started");
         fs::write(dir.join(KEPT), "[]").unwrap();

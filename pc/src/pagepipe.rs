@@ -93,7 +93,7 @@ fn send_car(message: &Value) {
     }
 }
 
-fn at_the_screen(pipe: &NamedPipeServer) -> bool {
+pub fn at_the_screen(pipe: &NamedPipeServer) -> bool {
     use windows_sys::Win32::System::{Pipes::GetNamedPipeClientSessionId, RemoteDesktop::WTSGetActiveConsoleSessionId};
     let mut session = u32::MAX;
     let read = unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut session) } != 0;

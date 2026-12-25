@@ -53,7 +53,7 @@
     state: 'streaming',
     pill: 'Streaming',
     title: 'Playing in your car',
-    text: 'This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.',
+    text: 'The screen your car shows is at the car’s size while it plays. Ending it here closes it and puts the screen back.',
     main: { do: 'end', label: 'End stream' },
     stream: 'playing',
     rows: [rows[0], { name: 'Sunshine', value: 'Running', tone: 'good' }, rows[2]],

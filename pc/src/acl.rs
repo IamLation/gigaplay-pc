@@ -110,7 +110,7 @@ fn is_folder(info: &BY_HANDLE_FILE_INFORMATION) -> bool {
     info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
 }
 
-fn read(file: &File) -> Result<String> {
+pub fn read(file: &impl AsRawHandle) -> Result<String> {
     let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     let mut needed = 0;
     unsafe { GetKernelObjectSecurity(file.as_raw_handle(), what, std::ptr::null_mut(), 0, &mut needed) };

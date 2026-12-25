@@ -157,7 +157,7 @@ pub fn view(seen: &Seen) -> View {
             Tone::Good,
             Sign::Playing,
             "Playing in your car",
-            "This PC’s screen is at the car’s size while it plays. Ending it here closes it and puts the screen back.".into(),
+            "The screen your car shows is at the car’s size while it plays. Ending it here closes it and puts the screen back.".into(),
             Some((Act::Ask(Ask::End), "End stream")),
             Some(off),
             "Gigaplay: playing in your car",
@@ -373,6 +373,8 @@ mod tests {
 
         let v = view(&Seen::Answer(Box::new(Status { stream: Stream::Playing, ..ready() })));
         assert_eq!((v.title, v.main), ("Playing in your car", Some((Act::Ask(Ask::End), "End stream"))));
+        assert!(v.text.starts_with("The screen your car shows is at the car’s size"), "not always the main one");
+        assert!(include_str!("../ui/demo.js").contains(&v.text));
 
         let v = view(&Seen::Answer(Box::new(Status { stream: Stream::Left, closes_in: Some(540), ..ready() })));
         assert_eq!((v.title, v.main), ("Your car left a game running", Some((Act::Ask(Ask::End), "Close it now"))));

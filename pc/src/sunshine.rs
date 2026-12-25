@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::ErrorKind,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::Mutex,
     time::{Duration, Instant},
@@ -43,6 +43,7 @@ pub const SERVICE: &str = "SunshineService";
 pub const CLIENT_NAME: &str = "Gigaplay";
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 const CLOSE_WITHIN: Duration = Duration::from_secs(60);
+const PUTTING_BACK_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 pub type Host = MoonlightHost<TokioHyperClient>;
 
@@ -72,6 +73,116 @@ fn config_dir() -> PathBuf {
 
 pub fn log_path() -> PathBuf {
     config_dir().join("sunshine.log")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mode {
+    pub w: u32,
+    pub h: u32,
+    pub hz: (u32, u32),
+}
+
+/// Sunshine keeps it exactly as long as a screen isn't back at its own size.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Note {
+    pub main: Mode,
+    pub screens: usize,
+    /// As the log's stamps count.
+    pub written: i64,
+}
+
+pub fn note() -> Option<Note> {
+    let path = note_path();
+    noted(&fs::read_to_string(&path).ok()?, written(&path).unwrap_or_default())
+}
+
+fn written(note: &Path) -> Option<i64> {
+    use windows_sys::Win32::{Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime};
+    let at = std::os::windows::fs::MetadataExt::last_write_time(&fs::metadata(note).ok()?);
+    let at = FILETIME { dwLowDateTime: at as u32, dwHighDateTime: (at >> 32) as u32 };
+    let mut local = at;
+    let read = unsafe { FileTimeToLocalFileTime(&at, &mut local) } != 0;
+    read.then(|| crate::closer::filetime_ms(local) as i64)
+}
+
+fn note_path() -> PathBuf {
+    config_dir().join("display_device.state")
+}
+
+pub fn putting_back() -> bool {
+    note().is_some() && recent(&note_path())
+}
+
+fn recent(note: &Path) -> bool {
+    let written = fs::metadata(note).and_then(|note| note.modified());
+    written.is_ok_and(|at| at.elapsed().unwrap_or_default() < PUTTING_BACK_FOR)
+}
+
+fn noted(text: &str, written: i64) -> Option<Note> {
+    let state: Value = serde_json::from_str(text).ok()?;
+    let main = &state["modified"]["original_modes"][state["initial"]["primary_devices"][0].as_str()?];
+    let number = |part: &str, name: &str| u32::try_from(main[part][name].as_u64()?).ok();
+    Some(Note {
+        main: Mode {
+            w: number("resolution", "width")?,
+            h: number("resolution", "height")?,
+            hz: (number("refresh_rate", "numerator")?, number("refresh_rate", "denominator")?),
+        },
+        screens: state["modified"]["topology"].as_array()?.len(),
+        written,
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Area {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Sunshine lists the screens, changes them, and notes how they were.
+pub fn listed(log: &str, noted: i64) -> Option<Vec<(String, Area)>> {
+    const AROUND: std::ops::RangeInclusive<i64> = -60_000..=2_000;
+    const LIST: &str = "Currently available devices:";
+    let screen = |each: &Value| {
+        let (at, size) = (&each["info"]["origin_point"], &each["info"]["resolution"]);
+        let place = |value: &Value| i32::try_from(value.as_i64()?).ok();
+        let length = |value: &Value| u32::try_from(value.as_u64()?).ok();
+        let area = Area { x: place(&at["x"])?, y: place(&at["y"])?, w: length(&size["width"])?, h: length(&size["height"])? };
+        Some((each["display_name"].as_str()?.to_string(), area))
+    };
+    let line = |at: usize| &log[log[..at].rfind('\n').map_or(0, |end| end + 1)..];
+    let (at, _) = log.rmatch_indices(LIST).find(|&(at, _)| crate::driver::stamp(line(at)).is_some_and(|at| AROUND.contains(&(at - noted))))?;
+    let list: Vec<Value> = serde_json::Deserializer::from_str(&log[at + LIST.len()..]).into_iter().next()?.ok()?;
+    Some(list.iter().filter_map(screen).collect())
+}
+
+/// `at` tells two captures of the same screen apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Shown {
+    pub at: i64,
+    pub area: Area,
+}
+
+pub fn shown() -> Option<Shown> {
+    captured(&log_tail(64 * 1024).ok()?)
+}
+
+fn captured(log: &str) -> Option<Shown> {
+    fn pair<T: std::str::FromStr>(line: &str, name: &str) -> Option<(T, T)> {
+        let (a, b) = line.strip_prefix(name)?.trim_start_matches([' ', ':']).trim_end().split_once('x')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    }
+    let (mut at, mut size, mut newest) = (None, None, None);
+    for line in log.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+        at = crate::driver::stamp(line).or(at);
+        size = pair(line, "Capture size").or(size);
+        if let Some((x, y)) = pair(line, "Offset") {
+            newest = at.zip(size.take()).map(|(at, (w, h))| Shown { at, area: Area { x, y, w, h } }).or(newest);
+        }
+    }
+    newest
 }
 
 pub fn installed() -> bool {
@@ -546,6 +657,108 @@ mod tests {
         let err = runtime.block_on(within(Duration::from_secs(1), host.server_info())).unwrap_err().to_string();
         assert_eq!(err, "no answer in 1 s");
         assert!(asked.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_note_names_the_main_screens_own_size() {
+        let two = r#"{
+  "initial": { "primary_devices": ["{b}"], "topology": [["{a}"], ["{b}"]] },
+  "modified": {
+    "original_hdr_states": {},
+    "original_modes": {
+      "{a}": { "refresh_rate": { "denominator": 1, "numerator": 60 }, "resolution": { "height": 1080, "width": 1920 } },
+      "{b}": { "refresh_rate": { "denominator": 1000, "numerator": 143998 }, "resolution": { "height": 1440, "width": 2560 } }
+    },
+    "original_primary_device": "",
+    "topology": [["{a}"], ["{b}"]]
+  }
+}"#;
+        assert_eq!(noted(two, 7), Some(Note { main: Mode { w: 2560, h: 1440, hz: (143998, 1000) }, screens: 2, written: 7 }));
+        let mirrored = two.replace(r#""topology": [["{a}"], ["{b}"]]"#, r#""topology": [["{a}", "{b}"]]"#);
+        assert_eq!(noted(&mirrored, 7).map(|note| note.screens), Some(1), "two that show the same are one");
+        let nothing = r#"{"initial":{"primary_devices":[],"topology":[]},"modified":{"original_hdr_states":{},"original_modes":{},"original_primary_device":"","topology":[]}}"#;
+        for not in ["", "null", "{", nothing, &two.replace(r#"["{b}"],"#, r#"["{c}"],"#)] {
+            assert_eq!(noted(not, 7), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn the_places_from_before_a_stream_are_in_the_log() {
+        let screen = |name: &str, x: i32, y: i32, primary: bool| {
+            json!({ "device_id": "{a}", "display_name": name, "edid": null, "friendly_name": "", "info": {
+                "hdr_state": null, "origin_point": { "x": x, "y": y }, "primary": primary, "resolution": { "height": 1080, "width": 1920 },
+            } })
+        };
+        let off = json!({ "device_id": "{b}", "display_name": "", "edid": null, "friendly_name": "", "info": null });
+        let list = |at: &str, screens: Value| format!("[2026-12-25 {at}]: Info: Currently available devices:\r\n{screens:#}\r\n[2026-12-25 {at}]: Info: x\r\n");
+        let older = list("01:10:00.000", json!([screen(r"\\.\DISPLAY1", 0, 0, true)]));
+        let start = list("03:22:27.640", json!([screen(r"\\.\DISPLAY2", -1920, 40, false), off, screen(r"\\.\DISPLAY1", 0, 0, true)]));
+        let back = list("03:40:00.000", json!([screen(r"\\.\DISPLAY1", 7, 7, true)]));
+        let area = |x, y| Area { x, y, w: 1920, h: 1080 };
+        let places = Some(vec![(r"\\.\DISPLAY2".to_string(), area(-1920, 40)), (r"\\.\DISPLAY1".to_string(), area(0, 0))]);
+        let at = |time: &str| crate::driver::stamp(&format!("[2026-12-25 {time}]")).unwrap();
+        let log = older.clone() + &start + &back;
+        for note in ["03:22:26.900", "03:22:28.100", "03:22:40.000"] {
+            assert_eq!(listed(&log, at(note)), places, "{note}: a line is stamped a little late, and the sizes take a moment");
+        }
+        for note in ["02:22:27.700", "04:22:27.700", "03:30:00.000"] {
+            assert_eq!(listed(&log, at(note)), None, "{note}: a start that isn't in the log, or a clock that changed");
+        }
+        assert_eq!(listed(&(older + &back), at("03:22:28.100")), None, "never another stream's");
+        assert_eq!(listed(&start[..start.rfind("origin_point").unwrap()], at("03:22:28.100")), None, "one still being written");
+        assert_eq!(listed("", 0), None);
+    }
+
+    #[test]
+    fn a_notes_time_is_the_logs() {
+        let note = std::env::temp_dir().join(format!("gigaplay-note-time-{}", std::process::id()));
+        assert_eq!(written(&note), None);
+        fs::write(&note, "{}").unwrap();
+        let utc = fs::metadata(&note).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        let zone = written(&note).unwrap() - utc;
+        assert!(zone % (15 * 60_000) == 0 && zone.abs() <= 14 * 3_600_000, "{zone}");
+        fs::remove_file(&note).unwrap();
+    }
+
+    #[test]
+    fn a_noted_screen_is_waited_for_a_week() {
+        let note = std::env::temp_dir().join(format!("gigaplay-note-{}", std::process::id()));
+        assert!(!recent(&note));
+        let file = fs::File::create(&note).unwrap();
+        let written = |days: u64| {
+            file.set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60)).unwrap();
+            recent(&note)
+        };
+        assert!(written(0) && written(6));
+        assert!(!written(8));
+        file.set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)).unwrap();
+        assert!(recent(&note), "a clock that was set back");
+        drop(file);
+        fs::remove_file(&note).unwrap();
+    }
+
+    fn capture(secs: u32, size: &str, offset: &str) -> String {
+        format!(
+            "[2026-12-24 20:11:{secs:02}.314]: Info: \r\nDevice Description : NVIDIA GeForce RTX 5080\r\nFeature Level      : 0x0000B100\r\nCapture size       : {size}\r\nOffset             : {offset}\r\nVirtual Desktop    : 4480x1440\r\n"
+        )
+    }
+
+    #[test]
+    fn the_newest_capture_in_the_log_is_the_screen_that_is_shown() {
+        let area = |log: &str| captured(log).map(|shown| shown.area);
+        let first = capture(2, "1024x768", "1920x312");
+        assert_eq!(area(&first), Some(Area { x: 1920, y: 312, w: 1024, h: 768 }));
+        assert_eq!(captured(&capture(3, "1024x768", "1920x312")).unwrap().at - captured(&first).unwrap().at, 1000, "the same screen, captured again");
+        let log = format!("{first}[2026-12-24 20:11:09.100]: Info: Colors: SDR\r\n{}", capture(9, "1080x1920", "0x0"));
+        let second = captured(&log);
+        assert_eq!(second.unwrap().area, Area { x: 0, y: 0, w: 1080, h: 1920 });
+        let tail = &log[log.find("Offset").unwrap()..];
+        assert_eq!(captured(tail), second, "a block that lost its start doesn't count");
+        assert_eq!(captured(&tail[..tail.rfind("Capture").unwrap()]), None);
+        let unfinished = format!("{first}Capture size       : 1080x1920\r\nOffset             : 19");
+        assert_eq!(area(&unfinished).map(|area| area.x), Some(1920), "nor one still being written");
+        assert_eq!(captured("Capture size       : x\r\nOffset             : 1x1\r\n"), None);
+        assert_eq!(captured(""), None);
     }
 
     #[test]

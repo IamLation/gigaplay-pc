@@ -313,18 +313,23 @@ pub async fn answer(line: &str) -> Status {
     status()
 }
 
-/// SYSTEM, Administrators and this service: everything. Whoever is signed in here: read and write.
-fn who() -> &'static str {
-    static WHO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    WHO.get_or_init(|| {
+/// SYSTEM, Administrators and this service: everything.
+pub fn ours_only() -> &'static str {
+    static OURS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    OURS.get_or_init(|| {
         let service = crate::winsvc::sid().ok().filter(|_| crate::winsvc::runs_with_own_sid()).unwrap_or_else(|| "LS".into());
-        format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{service})(A;;GRGW;;;IU)")
+        format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{service})")
     })
 }
 
+/// Whoever is signed in here too: read and write.
 pub fn create(name: &str, first: bool) -> Result<NamedPipeServer> {
+    create_for(&format!("{}(A;;GRGW;;;IU)", ours_only()), name, first)
+}
+
+pub fn create_for(who: &str, name: &str, first: bool) -> Result<NamedPipeServer> {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-    let descriptor = crate::acl::Descriptor::new(who())?;
+    let descriptor = crate::acl::Descriptor::new(who)?;
     let mut attributes = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: descriptor.0, bInheritHandle: 0 };
     let made = unsafe {
         ServerOptions::new()

@@ -24,8 +24,11 @@ mod page;
 mod pagepipe;
 mod pin;
 mod pinned;
+mod screenpipe;
+mod screens;
 mod session;
 mod setup;
+mod showing;
 mod signins;
 mod sound;
 mod state;
@@ -78,12 +81,14 @@ fn main() {
             Ok(())
         }
         "upkeep" => {
+            screens::start();
             if let Err(err) = setup::migrate() {
                 tracing::warn!("{err:#}");
             }
             driver::check_and_repair();
             Ok(())
         }
+        "screens" => screens::run(),
         "close-games" => {
             closer::run(&args[1..]);
             Ok(())

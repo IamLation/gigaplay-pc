@@ -16,6 +16,7 @@ const VK_LCONTROL: u16 = 0xA2;
 const VK_LMENU: u16 = 0xA4;
 const VK_LWIN: u16 = 0x5B;
 const VK_KEY_O: u16 = 0x4F;
+const VK_F1: u16 = 0x70;
 
 pub const ON_SCREEN_KEYBOARD: [u16; 3] = [VK_LCONTROL, VK_LWIN, VK_KEY_O];
 const MAX_BACK: u32 = 500;
@@ -24,6 +25,11 @@ const MAX_TEXT: usize = 2000;
 /// Never the Windows key. The media server checks the same list.
 pub fn phone_key(vk: u16) -> bool {
     matches!(vk, 0x08 | 0x09 | 0x0D | 0x1B | 0x20..=0x28 | 0x2E | 0x30..=0x39 | 0x41..=0x5A | 0x70..=0x7B | VK_LSHIFT | VK_LCONTROL | VK_LMENU)
+}
+
+/// Sunshine's shortcut for its display with that number.
+pub fn screen(number: u16) -> [u16; 4] {
+    [VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_F1 + number.min(12)]
 }
 
 fn modifier(vk: u16) -> KeyModifiers {
@@ -156,6 +162,17 @@ mod tests {
         );
         assert_eq!(parts("\n"), vec![Part::Key(VK_RETURN)]);
         assert_eq!(parts(""), vec![]);
+    }
+
+    #[test]
+    fn a_screens_number_is_sunshines_shortcut() {
+        assert_eq!(screen(0), [0xA2, 0xA4, 0xA0, 0x70]);
+        assert_eq!(screen(1), [0xA2, 0xA4, 0xA0, 0x71]);
+        assert_eq!(screen(40)[3], 0x7C, "F13 is its last");
+        assert_eq!(
+            screen(0).map(modifier).into_iter().fold(KeyModifiers::empty(), |all, each| all | each),
+            KeyModifiers::CTRL | KeyModifiers::ALT | KeyModifiers::SHIFT
+        );
     }
 
     #[test]

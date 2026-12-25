@@ -41,7 +41,7 @@ pub fn sunshine_says_missing(log: &str) -> bool {
     matches!((newest, warned), (Some(n), Some(w)) if n - w <= 20_000)
 }
 
-fn stamp(line: &str) -> Option<i64> {
+pub fn stamp(line: &str) -> Option<i64> {
     let s = line.strip_prefix('[')?.get(..23)?;
     let num = |from: usize, to: usize| s.get(from..to)?.parse::<i64>().ok();
     let (y, mo, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);

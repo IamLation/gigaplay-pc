@@ -44,10 +44,7 @@ fn since() -> Option<u64> {
 pub fn run(args: &[String]) {
     let started = Instant::now();
     let own: Vec<PathBuf> = args.iter().map(PathBuf::from).filter(|p| usable(p) && game_folder(p)).collect();
-    let mut roots = crate::steam::common_folders();
-    roots.extend(games::epic_folders().into_iter().filter(|p| game_folder(p)));
-    roots.extend(games::xbox_folders());
-    roots.retain(|p| usable(p));
+    let roots = libraries();
     let since = since();
 
     let me = std::process::id();
@@ -65,6 +62,29 @@ pub fn run(args: &[String]) {
         close(&targets);
     }
     info!(took = ?started.elapsed(), "closing games: done");
+}
+
+fn libraries() -> Vec<PathBuf> {
+    let mut roots = crate::steam::common_folders();
+    roots.extend(games::epic_folders().into_iter().filter(|p| game_folder(p)));
+    roots.extend(games::xbox_folders());
+    roots.retain(|p| usable(p));
+    roots
+}
+
+pub struct Started {
+    roots: Vec<PathBuf>,
+    since: Option<u64>,
+}
+
+impl Started {
+    pub fn now() -> Self {
+        Self { roots: libraries(), since: since() }
+    }
+
+    pub fn processes(&self) -> HashSet<u32> {
+        processes().iter().filter(|p| is_target(p, &[], &self.roots, self.since)).map(|p| p.pid).collect()
+    }
 }
 
 struct Proc {
@@ -140,7 +160,7 @@ fn processes() -> Vec<Proc> {
         .collect()
 }
 
-fn filetime_ms(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
+pub fn filetime_ms(time: windows_sys::Win32::Foundation::FILETIME) -> u64 {
     // 100 ns steps since 1601 to ms since 1970.
     let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     (ticks / 10_000).saturating_sub(11_644_473_600_000)
