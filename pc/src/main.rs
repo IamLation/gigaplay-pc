@@ -31,6 +31,7 @@ mod session;
 mod setup;
 mod showing;
 mod signins;
+mod silence;
 mod sound;
 mod state;
 mod steam;

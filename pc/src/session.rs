@@ -49,6 +49,8 @@ use crate::{
     local::Stream,
     screenpipe::{self, Heard, What},
     showing::{Coming, Do, Id, Pick, Showing},
+    silence::Silence,
+    sound,
     state::{self, State},
     sunshine,
 };
@@ -63,6 +65,7 @@ const MOUSE_BUTTON: u8 = 7;
 const MOUSE_SCROLL: u8 = 8;
 const MOUSE_HSCROLL: u8 = 9;
 const TOUCH: u8 = 10;
+const MOUSE_BY: u8 = 11;
 const TOUCH_QUIET: Duration = Duration::from_secs(1);
 
 const CAUGHT_UP: Duration = Duration::from_millis(80);
@@ -1120,6 +1123,8 @@ where
     let mut no_screen = false;
     let mut still = Still::default();
     let mut osk_check: Option<Instant> = None;
+    let mut silence = Silence::default();
+    let (listen, mut listened) = tokio::sync::mpsc::unbounded_channel();
     let mut fingers = Fingers::default();
     let mut showing = Showing::new(desktop, screenpipe::picked(), screenpipe::remembered(), before);
     let mut helper = screenpipe::listen();
@@ -1334,6 +1339,13 @@ where
                     && let Some(shown) = sunshine::shown() {
                         carry_out!(showing.captured(shown, now));
                     }
+                if !stopped && silence.second(audio) {
+                    let listen = listen.clone();
+                    tokio::task::spawn_blocking(move || listen.send(sound::playing()));
+                } else if let Some(back) = silence.back() {
+                    info!("the sound is back");
+                    send_json(out, &back);
+                }
                 let spread = latency.spread();
                 if osk_check.is_some_and(|at| now >= at) {
                     osk_check = None;
@@ -1391,6 +1403,13 @@ where
                 }
                 None
             }
+            Some(playing) = listened.recv(), if !stopped => {
+                if let Some(missing) = silence.hear(playing) {
+                    warn!(broken = %missing["broken"], "sound plays on the PC and doesn't reach the car");
+                    send_json(out, &missing);
+                }
+                None
+            }
             changed = stop.changed(), if !stopped => {
                 if changed.is_err() || *stop.borrow() {
                     info!("asked to stop");
@@ -1415,8 +1434,8 @@ where
                             }
                         }
                         Some(&PONG) => latency.pong(&data[1..], Instant::now()),
-                        Some(&(MOUSE_TO..=TOUCH)) if showing.moving() && !lets_go(&data) => {}
-                        Some(&MOUSE_TO) | Some(&MOUSE_BUTTON) | Some(&MOUSE_SCROLL) | Some(&MOUSE_HSCROLL) => pointer(&mut feeds.main.stream, mouse_event(&data)),
+                        Some(&(MOUSE_TO..=MOUSE_BY)) if showing.moving() && !lets_go(&data) => {}
+                        Some(&(MOUSE_TO | MOUSE_BY | MOUSE_BUTTON | MOUSE_SCROLL | MOUSE_HSCROLL)) => pointer(&mut feeds.main.stream, mouse_event(&data)),
                         Some(&TOUCH) => pointer(&mut feeds.main.stream, fingers.touch(touch_event(&data), Instant::now())),
                         _ => {}
                     },
@@ -1670,6 +1689,9 @@ fn mouse_event(data: &[u8]) -> Option<ClientInputEvent> {
             reference_width: u16_at(5).clamp(1, i16::MAX as u16) as i16,
             reference_height: u16_at(7).clamp(1, i16::MAX as u16) as i16,
         },
+        MOUSE_BY if data.len() >= 5 => {
+            ClientInputEvent::MouseMoveRelative { delta_x: i16::from_le_bytes([data[1], data[2]]), delta_y: i16::from_le_bytes([data[3], data[4]]) }
+        }
         MOUSE_BUTTON if data.len() >= 3 => ClientInputEvent::MouseButton {
             action: if data[2] == 1 { MouseButtonAction::Press } else { MouseButtonAction::Release },
             button: match data[1] {
@@ -1834,6 +1856,8 @@ mod tests {
         assert!(matches!(mouse_event(&[MOUSE_SCROLL, 0x88, 0xff]), Some(ClientInputEvent::MouseScrollVertical { scroll_y: -120 })));
         assert!(matches!(mouse_event(&[MOUSE_HSCROLL, 120, 0]), Some(ClientInputEvent::MouseScrollHorizontal { scroll_x: 120 })), "right");
         assert!(matches!(mouse_event(&[MOUSE_HSCROLL, 0x88, 0xff]), Some(ClientInputEvent::MouseScrollHorizontal { scroll_x: -120 })), "left");
+        assert!(matches!(mouse_event(&[MOUSE_BY, 0xf6, 0xff, 5, 0]), Some(ClientInputEvent::MouseMoveRelative { delta_x: -10, delta_y: 5 })));
+        assert!(mouse_event(&[MOUSE_BY, 1, 0, 1]).is_none(), "cut short");
         assert!(mouse_event(&[MOUSE_HSCROLL, 120]).is_none(), "cut short");
         assert!(mouse_event(&[MOUSE_TO, 100, 0]).is_none(), "cut short");
         assert!(mouse_event(&[PAD, 0, 0]).is_none());

@@ -558,6 +558,10 @@ pub fn log_tail(max: u64) -> Result<String> {
     win::file_tail(&log_path(), max).context("read Sunshine's log")
 }
 
+pub fn says_no_sound(log: &str) -> bool {
+    log.rsplit("Executing Do Cmd").next().is_some_and(|stream| stream.contains("There will be no audio"))
+}
+
 fn api_login(state: &State) -> Result<(&str, &str)> {
     match (&state.sunshine_user, &state.sunshine_pass) {
         (Some(user), Some(pass)) => Ok((user, pass)),
@@ -646,6 +650,21 @@ async fn approve_with_api(state: &State, pin: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_stream_says_whether_it_has_sound() {
+        let silent = "Info: Executing Do Cmd: [stream-sound]
+Error: Couldn't create audio policy config: [0x800401F0]
+Fatal: There will be no audio
+";
+        assert!(says_no_sound(silent));
+        assert!(!says_no_sound(&format!(
+            "{silent}Info: Executing Do Cmd: [stream-sound]
+Info: New streaming session started
+"
+        )));
+        assert!(!says_no_sound(""));
+    }
 
     #[test]
     fn a_sunshine_that_takes_a_question_and_never_answers_is_given_up() {
