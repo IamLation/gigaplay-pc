@@ -459,7 +459,10 @@ async fn handle(text: &str, state: &State, out: &UnboundedSender<Message>) {
                     json!({ "t": "app", "r": r, "error": "That app can't be opened here." })
                 } else {
                     match games::add_site(&state, named, &url).await {
-                        Ok(app) => json!({ "t": "app", "r": r, "app": app }),
+                        Ok(app) => {
+                            games::note_site(&app);
+                            json!({ "t": "app", "r": r, "app": app })
+                        }
                         Err(err) => json!({ "t": "app", "r": r, "error": format!("{err:#}") }),
                     }
                 };

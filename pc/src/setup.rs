@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use tracing::info;
 
 use crate::{
-    acl, api, install,
+    acl, api, awake, install,
     local::{self, Ask},
     state::{self, Link, State},
     sunshine,
@@ -75,11 +75,15 @@ fn set_up(fresh: bool, progress: &Progress) -> Result<()> {
             state.save()?;
         }
         if state.device_id.is_none() || state.code_key.is_none() {
+            let new = state.device_id.is_none();
             let registered = api::register(&state).await?;
             state.device_id = Some(registered.id);
             state.device_key = Some(registered.key);
             state.code_key = Some(registered.code_key);
             state.save()?;
+            if new && let Err(err) = awake::on_from_the_start() {
+                tracing::warn!("keep awake stays off: {err}");
+            }
         }
         Ok::<_, anyhow::Error>(())
     })?;

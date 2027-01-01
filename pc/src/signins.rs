@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::devtools::Devtools;
 
-/// No `markers` where visitors get the same cookies (Netflix) or no cookie tells (Disney+).
+/// No `markers` where visitors get the same cookies (Netflix) or no cookie tells (Disney+). Prime Video's are Amazon's:
+/// without them, somebody may still be signed in at primevideo.com.
 pub struct Service {
     pub id: &'static str,
     pub domains: &'static [&'static str],
@@ -82,7 +83,11 @@ pub fn state(service: &Service, cookies: &[Cookie], now: f64) -> State {
             && cookie.size.is_none_or(|size| size > cookie.name.len())
             && (cookie.session || cookie.expires.is_none_or(|at| at > now))
     });
-    if signed_in { State::In } else { State::Out }
+    match signed_in {
+        true => State::In,
+        false if service.id == "primevideo" => State::Hidden,
+        false => State::Out,
+    }
 }
 
 fn origins(service: &Service, cookies: &[&Cookie]) -> Vec<String> {
@@ -149,12 +154,14 @@ struct Known {
     at: Option<Instant>,
     working: bool,
     leaving: Vec<&'static str>,
+    /// What is known may be from before the last sign-in.
+    unsure: bool,
 }
 
-static KNOWN: Mutex<Known> = Mutex::new(Known { states: Vec::new(), at: None, working: false, leaving: Vec::new() });
+static KNOWN: Mutex<Known> = Mutex::new(Known { states: Vec::new(), at: None, working: false, leaving: Vec::new(), unsure: false });
 static RUN: Mutex<()> = Mutex::new(());
 
-fn message(known: &Known) -> Value {
+fn message(known: &Known, signing: bool) -> Value {
     let waiting = if known.working { State::Checking } else { State::Unknown };
     let services: Vec<Value> = SERVICES
         .iter()
@@ -169,11 +176,11 @@ fn message(known: &Known) -> Value {
             json!({ "id": service.id, "state": state })
         })
         .collect();
-    json!({ "kind": "services", "services": services })
+    json!({ "kind": "services", "signing": signing, "checking": known.working, "unsure": known.unsure, "services": services })
 }
 
 fn tell(known: &Known) {
-    crate::window::send(message(known));
+    crate::window::send(message(known, crate::chrome::signing_in()));
 }
 
 fn start(leaving: Option<&'static Service>) {
@@ -185,6 +192,7 @@ fn start(leaving: Option<&'static Service>) {
             Some(service) => known.leaving.retain(|id| *id != service.id),
             None => known.working = false,
         }
+        known.unsure = found.is_err();
         match found {
             Ok(cookies) => {
                 let now = now();
@@ -199,7 +207,7 @@ fn start(leaving: Option<&'static Service>) {
 
 fn begin(now: bool) -> bool {
     let Ok(mut known) = KNOWN.lock() else { return false };
-    let due = !known.working && (now || known.at.is_none_or(|at| at.elapsed() >= AGAIN));
+    let due = !known.working && (now || known.unsure || known.at.is_none_or(|at| at.elapsed() >= AGAIN));
     known.working |= due;
     tell(&known);
     due
@@ -211,10 +219,21 @@ pub fn asked() {
     }
 }
 
-pub fn check_now() {
+fn check_now() {
     if begin(true) {
         start(None);
     }
+}
+
+pub fn watch(chrome: u32) {
+    std::thread::spawn(move || {
+        if crate::chrome::wait_closed(chrome) {
+            check_now();
+        } else if let Ok(mut known) = KNOWN.lock() {
+            known.unsure = true;
+            tell(&known);
+        }
+    });
 }
 
 pub fn sign_out(app: &str) {
@@ -276,6 +295,9 @@ mod tests {
         let netflix = &SERVICES[0];
         assert_eq!(state(netflix, &[cookie("NetflixId", ".netflix.com", NOW + 3600.0)], NOW), State::Hidden, "visitors have its ID cookies too");
         assert_eq!(state(netflix, &[], NOW), State::Hidden);
+        let prime = SERVICES.iter().find(|s| s.id == "primevideo").unwrap();
+        assert_eq!(state(prime, &[cookie("at-main", ".amazon.com", NOW + 3600.0)], NOW), State::In);
+        assert_eq!(state(prime, &[], NOW), State::Hidden, "never that nobody is signed in");
     }
 
     #[test]
@@ -332,9 +354,10 @@ mod tests {
 
     #[test]
     fn the_page_hears_each_state() {
-        let known = Known { states: vec![("twitch", State::In), ("peacock", State::Out)], at: None, working: true, leaving: vec!["spotify"] };
-        let said = message(&known);
+        let known = Known { states: vec![("twitch", State::In), ("peacock", State::Out)], at: None, working: true, leaving: vec!["spotify"], unsure: false };
+        let said = message(&known, true);
         assert_eq!(said["kind"], "services");
+        assert_eq!([&said["signing"], &said["checking"], &said["unsure"]], [true, true, false]);
         assert_eq!(said["services"][10], json!({ "id": "twitch", "state": "in" }));
         assert_eq!(said["services"][1], json!({ "id": "youtubetv", "state": "checking" }), "not known yet, being checked");
         assert_eq!(said["services"][6], json!({ "id": "peacock", "state": "out" }));
@@ -344,9 +367,9 @@ mod tests {
         };
         assert_eq!(hidden(&said), ["netflix", "disneyplus", "hbomax", "paramountplus"], "nothing to check, so never checking");
         let idle = Known { working: false, leaving: Vec::new(), ..known };
-        assert_eq!(message(&idle)["services"][1]["state"], "unknown", "no check has answered");
-        assert_eq!(message(&idle)["services"][10]["state"], "in", "a failed check leaves the last known");
-        assert_eq!(hidden(&message(&idle)), hidden(&said), "a failed check isn't theirs");
+        assert_eq!(message(&idle, false)["services"][1]["state"], "unknown", "no check has answered");
+        assert_eq!(message(&idle, false)["services"][10]["state"], "in", "a failed check leaves the last known");
+        assert_eq!(hidden(&message(&idle, false)), hidden(&said), "a failed check isn't theirs");
     }
 
     #[test]

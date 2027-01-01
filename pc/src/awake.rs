@@ -33,6 +33,10 @@ pub fn restore() {
     apply();
 }
 
+pub fn on_from_the_start() -> std::io::Result<()> {
+    std::fs::write(file(), b"")
+}
+
 pub fn set(on: bool) {
     WANTED.store(on, Ordering::SeqCst);
     let kept = if on { std::fs::write(file(), b"") } else { std::fs::remove_file(file()) };
@@ -70,6 +74,21 @@ pub fn apply() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_pc_stays_awake_until_somebody_says_otherwise() {
+        let _alone = state::alone();
+        std::fs::create_dir_all(state::data_dir()).unwrap();
+        let _ = std::fs::remove_file(file());
+        restore();
+        assert!(!wanted(), "set up before, never asked for");
+        on_from_the_start().unwrap();
+        restore();
+        assert!(wanted());
+        set(false);
+        restore();
+        assert!(!wanted(), "turned off: a restart leaves it so");
+    }
 
     #[test]
     fn awake_only_when_asked_and_gigaplay_is_on() {

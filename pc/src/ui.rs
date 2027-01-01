@@ -212,6 +212,10 @@ fn start_job(mode: Mode, progress: &Progress) {
     std::thread::spawn(move || {
         let result = job_of(mode)(&progress);
         window::set_closable(true);
+        if mode == Mode::Install && result.is_ok() {
+            crate::tray::hand_over(crate::install::open_app);
+            return window::close();
+        }
         progress.update(|s| match result {
             Ok(code) => {
                 s.code = code;
@@ -277,12 +281,6 @@ fn on_flow_page(mode: Mode, progress: &Progress, request: FromPage) {
         }
         FromPage::Start if matches!(stage, Stage::Ready | Stage::Failed) => start_job(mode, progress),
         FromPage::Code if mode == Mode::Code && stage != Stage::Working => start_job(mode, progress),
-        FromPage::Finish => {
-            if mode == Mode::Install {
-                crate::install::open_app();
-            }
-            window::close();
-        }
         FromPage::Close => window::close(),
         FromPage::Copy { text } => copy(text),
         _ => {}
@@ -384,6 +382,9 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
         FromPage::Ready => {
             window::send(hello(Mode::App, ""));
             window::send(bridge::status(&link.seen()));
+            if let Some(chrome) = crate::chrome::left_open() {
+                crate::signins::watch(chrome);
+            }
         }
         FromPage::Ask { ask } => link.ask(ask.ask()),
         FromPage::Code => answer(|| match local::link_code() {
@@ -416,16 +417,16 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
             Err(_) => json!({ "kind": "games", "error": "Gigaplay’s service isn’t running. Repair starts it again." }),
         }),
         FromPage::Services => crate::signins::asked(),
-        FromPage::SignIn { app } => answer(move || {
-            let opened = bridge::site(&app).ok_or_else(|| anyhow::anyhow!("not one of the car's apps")).and_then(crate::chrome::sign_in);
-            if let Ok(desk) = opened {
-                std::thread::spawn(move || {
-                    crate::chrome::wait_for(desk);
-                    crate::signins::check_now();
-                });
-            }
-            json!({ "kind": "signed_in", "app": app, "error": opened.err().map(|err| format!("{err:#}")) })
-        }),
+        FromPage::Chrome => answer(|| json!({ "kind": "chrome", "chrome": crate::chrome::installed() })),
+        FromPage::SignIn { app } => {
+            std::thread::spawn(move || {
+                let opened = bridge::site(&app).ok_or_else(|| anyhow::anyhow!("not one of the car's apps")).and_then(crate::chrome::sign_in);
+                window::send(json!({ "kind": "signed_in", "app": app, "error": opened.as_ref().err().map(|err| format!("{err:#}")) }));
+                if let Ok(desk) = opened {
+                    crate::signins::watch(desk);
+                }
+            });
+        }
         FromPage::SignOut { app } => crate::signins::sign_out(&app),
         FromPage::StartWithWindows { on } => {
             let set = crate::app::set_start_with_windows(on);
@@ -448,7 +449,7 @@ fn on_app_page(link: &crate::app::Link, request: FromPage) {
         }
         FromPage::Open { url } => open(&url),
         FromPage::Close => window::close(),
-        FromPage::Start | FromPage::Finish | FromPage::Window { .. } => {}
+        FromPage::Start | FromPage::Window { .. } => {}
     }
 }
 

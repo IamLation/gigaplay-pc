@@ -87,6 +87,7 @@ pub fn sign_in(url: &str) -> Result<u32> {
         bail!("not an https address");
     }
     let (chrome, profile) = ready()?;
+    ensure!(!read_pid(&pid_file()).is_some_and(|pid| running(&profile) == Some(pid)), "Your car is using Chrome.");
     end_check();
     let child = {
         let _spawning = SPAWN.lock();
@@ -99,10 +100,29 @@ pub fn sign_in(url: &str) -> Result<u32> {
     Ok(child.id())
 }
 
-pub fn wait_for(pid: u32) {
+pub fn signing_in() -> bool {
+    read_pid(&desk_pid_file()).is_some_and(is_chrome)
+}
+
+pub fn left_open() -> Option<u32> {
+    let pid = read_pid(&desk_pid_file())?;
+    if running(&profile_dir().ok()?) == Some(pid) {
+        return Some(pid);
+    }
+    let _ = fs::remove_file(desk_pid_file());
+    None
+}
+
+/// Whether the person closed it: the car's Chrome takes the pid file away first.
+pub fn wait_closed(pid: u32) -> bool {
     if let Some(process) = process::open(pid) {
         process.wait(Duration::from_millis(u64::from(u32::MAX)));
     }
+    let closed = read_pid(&desk_pid_file()) == Some(pid);
+    if closed {
+        let _ = fs::remove_file(desk_pid_file());
+    }
+    closed
 }
 
 pub struct Headless {

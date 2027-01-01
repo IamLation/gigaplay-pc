@@ -229,7 +229,7 @@ fn shortcut(exe: &Path, lnk: &Path) -> Result<()> {
 pub fn run(progress: &Progress) -> Result<Option<String>> {
     info!(version = crate::VERSION, "installing");
     state::take_over()?;
-    progress.steps(&["Controller driver", "Streaming engine", "Gigaplay for PC", "Linking this PC"]);
+    progress.steps(&["Controller driver", "Streaming engine", "Gigaplay for PC", "Getting this PC ready"]);
     progress.start(0);
     controller_driver()?;
     progress.done(0);

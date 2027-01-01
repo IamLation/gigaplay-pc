@@ -408,6 +408,21 @@ pub fn is_site(app: &str) -> bool {
     kept().is_some_and(|list| listed_site(&list, app))
 }
 
+static OPENED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The kept list doesn't have an app yet the first time a car opens it.
+pub fn note_site(app: &str) {
+    if let Ok(mut opened) = OPENED.lock()
+        && !opened.iter().any(|each| each == app)
+    {
+        opened.push(app.to_string());
+    }
+}
+
+pub fn in_chrome(app: &str) -> bool {
+    OPENED.lock().is_ok_and(|opened| opened.iter().any(|each| each == app)) || is_site(app)
+}
+
 fn listed_site(list: &[Value], app: &str) -> bool {
     list.iter().any(|each| each["name"] == app && each["kind"] == "app")
 }
@@ -627,6 +642,13 @@ mod tests {
         fs::write(dir.join(KEPT), "[]").unwrap();
         assert!(kept_in(&dir).is_none(), "an empty list isn't an answer");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_app_is_in_chrome_from_its_first_time() {
+        assert!(!in_chrome("Tubi"));
+        note_site("Tubi");
+        assert!(in_chrome("Tubi") && !in_chrome("Desktop"));
     }
 
     #[test]

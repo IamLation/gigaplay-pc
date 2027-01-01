@@ -102,6 +102,7 @@ pub enum FromPage {
     PinOffered,
     Games,
     Services,
+    Chrome,
     SignIn { app: String },
     SignOut { app: String },
     StartWithWindows { on: bool },
@@ -110,7 +111,6 @@ pub enum FromPage {
     Repair,
     Open { url: String },
     Start,
-    Finish,
     Close,
 }
 
@@ -172,6 +172,7 @@ pub fn status(seen: &Seen) -> Value {
         "online": answer.is_some_and(|s| s.online),
         "stream": stream,
         "playing": answer.and_then(|s| s.playing.clone()),
+        "car_app": answer.is_some_and(|s| s.site),
         "update": answer.and_then(|s| s.update.clone()),
     })
 }
@@ -242,6 +243,7 @@ mod tests {
         );
         assert_eq!(parse(r#"{"do":"window","act":"caption","max":null}"#), Some(FromPage::Window { act: WindowAct::Caption, max: None }));
         assert_eq!(parse(r#"{"do":"services"}"#), Some(FromPage::Services));
+        assert_eq!(parse(r#"{"do":"chrome"}"#), Some(FromPage::Chrome));
         assert_eq!(parse(r#"{"do":"sign_out","app":"peacock"}"#), Some(FromPage::SignOut { app: "peacock".into() }));
         assert_eq!(parse(r#"{"do":"cars"}"#), Some(FromPage::Cars));
         assert_eq!(parse(r#"{"do":"unlink","id":"0d52521379b0eeea"}"#), Some(FromPage::Unlink { id: "0d52521379b0eeea".into() }));
@@ -296,6 +298,9 @@ mod tests {
             (Some("Streaming"), Some("playing"), Some("Cyberpunk 2077"))
         );
         assert_eq!(playing["main"], json!({ "do": "end", "label": "End stream" }));
+        assert_eq!(playing["car_app"], false, "a game leaves Chrome free for a sign-in");
+        let app = Status { stream: Stream::Left, playing: Some("Netflix".into()), site: true, ..ready() };
+        assert_eq!(status(&Seen::Answer(Box::new(app)))["car_app"], true);
 
         let off = status(&Seen::Answer(Box::new(Status { off: true, ..ready() })));
         assert_eq!((off["pill"].as_str(), &off["main"]), (Some("Off"), &json!({ "do": "on", "label": "Turn on" })));

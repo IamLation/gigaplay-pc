@@ -7,9 +7,10 @@
   const reply = (m, ms = 30) => setTimeout(() => window.gigaplay.receive(m), ms);
   const names = ['Netflix', 'YouTube TV', 'Hulu', 'Disney+', 'HBO Max', 'Prime Video', 'Peacock', 'Paramount+', 'Crunchyroll', 'Apple TV', 'Twitch', 'Spotify'];
   const ids = ['netflix', 'youtubetv', 'hulu', 'disneyplus', 'hbomax', 'primevideo', 'peacock', 'paramountplus', 'crunchyroll', 'appletv', 'twitch', 'spotify'];
-  const hidden = { netflix: 'hidden', disneyplus: 'hidden', hbomax: 'hidden', paramountplus: 'hidden' };
-  const signedIn = Object.assign({}, hidden, { youtubetv: 'in', spotify: 'in' });
-  const mixed = Object.assign({}, hidden, { youtubetv: 'out', hulu: 'checking', primevideo: 'unknown', peacock: 'in' });
+  const hidden = { netflix: 'hidden', disneyplus: 'hidden', hbomax: 'hidden', paramountplus: 'hidden', primevideo: 'hidden' };
+  const none = /^(nocars|nochrome|nocode|nocars-off)$/.test(scene);
+  const signedIn = Object.assign({}, hidden, none ? {} : { youtubetv: 'in', spotify: 'in' });
+  const mixed = Object.assign({}, hidden, { youtubetv: 'out', hulu: 'out', primevideo: 'in', peacock: 'in' });
   const services = Object.fromEntries(
     ids.map((id) => [id, scene === 'checking' ? 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
   );
@@ -23,7 +24,11 @@
     { id: 'a3', label: null, linked: null, used: ago(1) },
     { id: 'older', label: null, linked: null, used: ago(26) },
   ];
-  if (scene === 'nocars') cars = [];
+  if (none) cars = [];
+  let chrome = !/nochrome/.test(scene);
+  let signing = false;
+  const mark = (marks) => localStorage.setItem('opened', JSON.stringify(marks));
+  if (!q.has('keep')) mark(scene === 'mixed' ? { netflix: 'closed', hulu: 'closed', disneyplus: 'closed' } : {});
   const win = { kind: 'window', maximized: scene === 'maximized', mica: q.get('mica') === '1', hover: scene === 'maxhover' ? 'max' : null, pressed: false };
   const rows = [
     { name: 'Gigaplay’s server', value: 'Connected', tone: 'good' },
@@ -47,6 +52,7 @@
     online: true,
     stream: 'none',
     playing: null,
+    car_app: false,
     update: null,
   };
   const playing = {
@@ -60,7 +66,7 @@
   };
   const statuses = {
     streaming: Object.assign({}, ready, playing, { playing: 'Ember Road (Steam)' }),
-    netflix: Object.assign({}, ready, playing, { playing: 'Netflix' }),
+    netflix: Object.assign({}, ready, playing, { playing: 'Netflix', car_app: true }),
     off: Object.assign({}, ready, { state: 'off', pill: 'Off', title: 'Gigaplay is off', text: 'Your car can’t start games on this PC until you turn it on.', main: { do: 'on', label: 'Turn on' }, switch: null }),
     broken: Object.assign({}, ready, {
       service: 'silent',
@@ -82,16 +88,17 @@
     }),
     update: Object.assign({}, ready, { auto_update: false, update: '0.2.49' }),
     offer: Object.assign({}, ready, { pin: 0, offer_pin: true }),
-    offerplaying: Object.assign({}, ready, playing, { playing: 'Netflix', pin: 0, offer_pin: true }),
+    offerplaying: Object.assign({}, ready, playing, { playing: 'Netflix', car_app: true, pin: 0, offer_pin: true }),
+    'nocars-off': Object.assign({}, ready, { state: 'off', pill: 'Off', title: 'Gigaplay is off', text: 'Your car can’t start games on this PC until you turn it on.', main: { do: 'on', label: 'Turn on' }, switch: null }),
     pin: Object.assign({}, ready, { pin: 4 }),
-    pinplaying: Object.assign({}, ready, playing, { playing: 'Netflix', pin: 4 }),
+    pinplaying: Object.assign({}, ready, playing, { playing: 'Netflix', car_app: true, pin: 4 }),
   };
   const titles = ['Ember Road', 'Low Orbit', 'Night Market', 'Tidewater', 'Signal Lost', 'Paper Kingdom', 'Glass Canyon', 'Iron Meadow', 'Last Light Racing', 'Northbound'];
   const games = [{ app: 'Steam Big Picture', name: 'Steam', art: null, kind: 'steam' }].concat(
     titles.map((t, i) => ({ app: t + ' (Steam)', name: t, art: `https://demo.invalid/art/${i}.svg`, kind: 'steam-game' })),
   );
   const steps = {
-    install: ['Controller driver', 'Streaming engine', 'Gigaplay for PC', 'Linking this PC'],
+    install: ['Controller driver', 'Streaming engine', 'Gigaplay for PC', 'Getting this PC ready'],
     uninstall: ['Stopping Gigaplay', 'Cleaning up Sunshine', 'Removing files'],
     repair: ['Sunshine', 'Linking this PC', 'Gigaplay’s service', 'Controller driver'],
     code: [],
@@ -100,20 +107,31 @@
   const flows = {
     ready: { stage: 'ready', steps: [] },
     working: { stage: 'working', steps: marks(steps[mode] || [], 1) },
-    done: { stage: 'done', steps: marks(steps[mode] || [], 9), code: '7HQ4-M2XD' },
+    done: { stage: mode === 'install' ? 'working' : 'done', steps: marks(steps[mode] || [], 9), code: '7HQ4-M2XD' },
     failed: {
       stage: 'failed',
       steps: [],
       error: 'Windows is still installing something else (Windows Update, or another program’s setup) and only does one installation at a time, so Sunshine couldn’t install. Let that finish, then run Gigaplay Setup again.',
     },
   };
-  const sendServices = () => reply({ kind: 'services', services: ids.map((id) => ({ id, state: services[id] })) }, 120);
+  const sendServices = () => reply({ kind: 'services', signing, checking: false, unsure: false, services: ids.map((id) => ({ id, state: services[id] })) }, 120);
   const sendCars = () => {
     if (scene === 'oldserver') reply({ kind: 'cars', cars: null }, 120);
     else if (scene === 'carsoffline') reply({ kind: 'cars', cars: null, error: 'This PC can’t reach Gigaplay right now. Check its internet and try again.' }, 120);
     else if (scene !== 'carswaiting') reply({ kind: 'cars', cars }, 120);
   };
 
+  window.demo = {
+    links: () => (cars = [{ id: 'a1', label: 'Tesla', linked: ago(0), used: ago(0) }]),
+    unlinks: () => (cars = []),
+    getsChrome: () => (chrome = true),
+    closes: (app, state) => {
+      signing = false;
+      if (state) services[app] = state;
+      sendServices();
+    },
+    says: (m) => reply(Object.assign({}, ready, m)),
+  };
   window.ipc = {
     postMessage(text) {
       const m = JSON.parse(text);
@@ -125,7 +143,7 @@
             version: '0.2.48',
             pc: 'DESKTOP-7Q2L',
             apps: ids.map((id, i) => ({ id, name: names[i] })),
-            chrome: scene !== 'nochrome',
+            chrome,
             start_with_windows: true,
             logs: 'C:\\Program Files\\Gigaplay\\logs',
           });
@@ -143,7 +161,11 @@
           if (scene !== 'checking') sendServices();
           break;
         case 'sign_in':
+          signing = true;
           reply({ kind: 'signed_in', app: m.app, error: null }, 300);
+          break;
+        case 'chrome':
+          reply({ kind: 'chrome', chrome });
           break;
         case 'sign_out':
           services[m.app] = 'out';
@@ -169,7 +191,8 @@
           reply(Object.assign({}, ready, { pin: 0 }), 1500);
           break;
         case 'code':
-          reply({ kind: 'code', code: '7HQ4-M2XD' });
+          if (scene === 'nocode') reply({ kind: 'code', error: 'Couldn’t get a code. Check this PC’s internet, then try again.' });
+          else reply({ kind: 'code', code: '7HQ4-M2XD' });
           break;
         case 'games':
           reply(scene === 'nogames' ? { kind: 'games', games: [] } : { kind: 'games', games });

@@ -278,6 +278,18 @@ pub fn open_window(code: bool) -> bool {
     true
 }
 
+/// The window opens from another process, which Windows keeps behind without leave from the one in front.
+pub fn hand_over(open: impl FnOnce()) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    open();
+    let started = std::time::Instant::now();
+    while find(WINDOW_CLASS).is_null() && started.elapsed().as_secs() < 15 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+}
+
 pub fn close_window() {
     let window = find(WINDOW_CLASS);
     if !window.is_null() {

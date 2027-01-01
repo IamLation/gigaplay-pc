@@ -134,6 +134,8 @@ pub struct Status {
     pub unlinked: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub playing: Option<String>,
+    #[serde(default)]
+    pub site: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +156,7 @@ fn yes() -> bool {
 
 fn status() -> Status {
     let (stream, closes_in) = session::phase();
+    let playing = session::playing();
     Status {
         v: crate::VERSION.to_string(),
         set_up: agent::set_up(),
@@ -170,7 +173,8 @@ fn status() -> Status {
         pin: crate::pin::length(),
         offer_pin: crate::pin::offering(),
         unlinked: None,
-        playing: session::playing(),
+        site: playing.as_deref().is_some_and(crate::games::in_chrome),
+        playing,
         update: crate::update::pending(),
         games: None,
         logs: None,

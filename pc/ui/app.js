@@ -1,6 +1,17 @@
 'use strict';
 
 const query = new URLSearchParams(location.search);
+const OPENED = 'opened';
+const MINUTE = 60e3;
+
+function kept() {
+  try {
+    return JSON.parse(localStorage.getItem(OPENED)) || {};
+  } catch {
+    return {};
+  }
+}
+
 const state = {
   mode: query.get('mode') || 'app',
   page: query.get('page') || 'apps',
@@ -9,8 +20,17 @@ const state = {
   win: null,
   services: null,
   signing: {},
+  opened: {},
+  checking: false,
+  unsure: false,
+  more: false,
   arming: null,
   cars: undefined,
+  linked: null,
+  justLinked: false,
+  waited: false,
+  awake: null,
+  carApp: false,
   unlinking: null,
   code: null,
   copied: false,
@@ -81,7 +101,7 @@ const PAGES = [
 ];
 
 const USES = {
-  apps: ['hello', 'services', 'signing', 'arming'],
+  apps: ['hello', 'services', 'signing', 'opened', 'checking', 'unsure', 'more', 'arming', 'linked', 'justLinked', 'waited', 'carApp'],
   games: ['games'],
   cars: ['cars', 'code', 'copied', 'unlinked', 'unlinking', 'arming', 'playing', 'pin', 'pinEdit', 'pinWait', 'pinError'],
   settings: ['hello', 'status', 'settings', 'installing', 'logs'],
@@ -146,19 +166,27 @@ function go(to) {
   state.page = to;
   state.arming = null;
   state.menu = false;
-  if (to === 'apps') askServices();
-  if (to === 'cars') {
-    freshCode();
+  if (to === 'apps') {
+    askServices();
     askCars();
   }
+  if (to === 'cars') askCars();
+  if (codeShows()) freshCode();
   if (to === 'games') askGames();
   render(moved);
   if (moved) document.getElementById('scroll').scrollTop = 0;
 }
 
+const chromeOpen = () => Object.values(state.opened).includes('open');
+
 function askServices() {
-  if (Object.values(state.signing).includes('open')) return;
-  send({ do: 'services' });
+  for (const id of Object.keys(state.signing)) if (state.signing[id].error) delete state.signing[id];
+  if (!chromeOpen()) send({ do: 'services' });
+}
+
+function mark(id, as) {
+  state.opened[id] = as;
+  localStorage.setItem(OPENED, JSON.stringify(state.opened));
 }
 
 function askCars() {
@@ -177,8 +205,39 @@ function askCode() {
 
 function freshCode() {
   const c = state.code;
-  if (!c || c.error || Date.now() - c.at > 50 * 60e3) askCode();
+  if (!c || c.error || Date.now() - c.at > 30 * MINUTE) askCode();
 }
+
+const firstPage = () => state.linked === false || (state.linked && state.justLinked);
+const codeShows = () => state.page === 'cars' || (state.page === 'apps' && state.linked === false);
+
+function heardCars(list) {
+  state.cars = list;
+  if (!Array.isArray(list)) {
+    if (!list) state.waited = true;
+    return;
+  }
+  const linked = list.length > 0;
+  const before = state.linked;
+  if (linked && before === false) {
+    state.justLinked = true;
+    say('Your car is linked. Tap an app there. Leave this PC on.');
+  }
+  if (!linked) state.justLinked = false;
+  state.linked = linked;
+  if (!linked && before !== false && codeShows()) freshCode();
+}
+
+function tick() {
+  if (document.hidden) return;
+  if (state.hello && !state.hello.chrome) send({ do: 'chrome' });
+  if (!state.linked && (state.page === 'apps' || state.page === 'cars')) send({ do: 'cars' });
+  // The server takes 30 codes an hour from a PC.
+  const c = state.code;
+  if (codeShows() && c && Date.now() - c.at > (c.error ? 5 : 59.5) * MINUTE) askCode();
+}
+
+const say = (text) => (document.getElementById('said').textContent = text);
 
 function askGames() {
   if (state.games !== 'waiting') state.games = state.games && state.games.games ? state.games : 'waiting';
@@ -256,7 +315,7 @@ function strip() {
       s.main && button(s.main.label, 'graphite', () => act(s.main), { small: true }),
     );
   }
-  if (!s.main) return s.offer_pin ? pinOffer() : null;
+  if (!s.main) return s.offer_pin && !state.justLinked ? pinOffer() : null;
   return h(
     'div',
     { class: 'strip', role: 'status' },
@@ -285,51 +344,108 @@ function pinOffer() {
 }
 
 function appTile(app) {
-  const id = app.id;
+  const { id, name } = app;
   const chrome = state.hello.chrome;
-  const known = state.services ? state.services[id] || 'unknown' : 'checking';
+  const known = (state.services && state.services[id]) || 'unknown';
   const doing = state.signing[id];
+  const was = state.opened[id];
+  const open = was === 'open';
   const armed = state.arming === 'out:' + id;
+  const o = { small: true, k: 'key-' + id };
+  const canSignIn = chrome && !state.carApp && !open && known !== 'in' && !doing;
   let key = null;
   let line = null;
-  if (doing === 'leaving') key = button('Sign out', 'red', null, { small: true, waiting: true, k: 'key-' + id });
-  else if (known === 'in' && armed) key = button('Yes, sign out', 'danger', () => signOut(id), { small: true, k: 'key-' + id, label: `Sign out of ${app.name} on this PC` });
-  else if (known === 'in') key = button('Sign out', 'red', () => arm('out:' + id), { small: true, k: 'key-' + id, disabled: !chrome, label: `Sign out of ${app.name}` });
-  else if (known !== 'checking') {
-    const label = known === 'out' ? `Sign in to ${app.name}` : `Open ${app.name} in Chrome`;
-    key = button(known === 'out' ? 'Sign in' : 'Open', 'graphite', () => signIn(id), { small: true, k: 'key-' + id, disabled: !chrome, waiting: doing === 'waiting', label });
+  if (doing === 'leaving') key = button('Sign out', 'red', null, { ...o, waiting: true });
+  else if (open) line = h('p', { class: 'meta' }, 'Close Chrome when you’re signed in.');
+  else if (known === 'in') {
+    line = h('p', { class: 'meta signed' }, icon('check'), 'Signed in');
+    key = armed
+      ? button('Yes, sign out', 'danger', () => signOut(id), { ...o, label: `Sign out of ${name} on this PC` })
+      : button('Sign out', 'red', () => arm('out:' + id), { ...o, disabled: !chrome || state.carApp || chromeOpen(), label: `Sign out of ${name}` });
+  } else {
+    key = button('Sign in', 'graphite', () => signIn(id), { ...o, disabled: !chrome || state.carApp, waiting: doing === 'waiting', label: `Sign in to ${name}` });
+    if (was && known === 'hidden') line = h('p', { class: 'meta' }, 'Signed in? It’s kept for your car.');
+    else if (was && state.checking) line = h('p', { class: 'meta' }, 'Checking…');
+    else if (was && known === 'out' && !state.unsure) line = h('p', { class: 'meta' }, 'Not signed in');
   }
-
-  if (doing && doing.error) line = h('span', { class: 'meta error' }, doing.error);
-  else if (doing === 'open') line = h('span', { class: 'meta' }, 'Finish signing in in Chrome, then close it.');
-  else if (known === 'checking') line = h('span', { class: 'meta' }, 'Checking…');
-  else if (known === 'in') line = h('span', { class: 'meta signed' }, icon('check'), 'Signed in');
-  else if (known === 'out') line = h('span', { class: 'meta' }, 'Not signed in');
-  else if (known === 'unknown') line = h('span', { class: 'meta' }, 'Couldn’t check');
-
+  if (doing && doing.error) line = h('p', { class: 'meta error' }, doing.error);
+  if (line) line.classList.add('tile-line');
   return h(
     'div',
     { class: 'tile' },
-    h('button', { class: 'well', type: 'button', onclick: () => signIn(id), disabled: !chrome, 'aria-label': `Open ${app.name} in Chrome`, 'data-k': 'open-' + id }, logo(id)),
-    h('div', { class: 'tile-foot' }, h('div', { class: 'what' }, h('b', {}, app.name), line), key),
+    h('button', { class: 'well', type: 'button', tabindex: '-1', 'aria-hidden': 'true', onclick: () => signIn(id), disabled: !canSignIn }, logo(id)),
+    h('div', { class: 'tile-foot' }, h('b', { title: name }, name), key),
+    line,
   );
 }
 
+const CAR_APP = 'Your car is using Chrome.';
+const getChrome = (o) => button('Get Chrome', 'white', () => openUrl('https://www.google.com/chrome/'), { icon: 'external', ...o });
+const tiles = (list) => h('div', { class: 'tiles' }, list.map(appTile));
+
 function apps() {
   const hello = state.hello;
-  if (!hello) return page(head('Apps'));
+  if (!hello || (state.linked === null && !state.waited)) {
+    const still = Array.from({ length: 6 }, () => h('div', { class: 'well still' }));
+    return page(h('div', { class: 'tiles late', 'aria-busy': 'true' }, still));
+  }
+  if (firstPage()) return signIns(hello);
   return page(
-    head('Apps', 'Sign in here once. Gigaplay keeps each sign-in for your car.'),
-    !hello.chrome &&
-      h(
-        'div',
-        { class: 'banner' },
-        icon('alert'),
-        h('p', {}, 'Apps open in Google Chrome, which isn’t on this PC yet.'),
-        button('Get Chrome', 'white', () => openUrl('https://www.google.com/chrome/'), { small: true, icon: 'external' }),
-      ),
-    h('div', { class: 'tiles' }, hello.apps.map(appTile)),
+    head('Apps', state.carApp ? CAR_APP : 'Sign in here, not in the car. Your car then opens them signed in.'),
+    !hello.chrome && h('div', { class: 'banner' }, icon('alert'), h('p', {}, 'Apps open in Google Chrome, which isn’t on this PC yet.'), getChrome({ small: true })),
+    tiles(hello.apps),
   );
+}
+
+function step(number, title, text, ...more) {
+  const ring = number ? h('span', { class: 'ring', 'aria-hidden': 'true' }, number) : h('span', { class: 'ring done' }, icon('check'));
+  return h('div', { class: 'step' }, ring, h('div', { class: 'step-what' }, h('h1', {}, title), h('p', {}, text)), ...more);
+}
+
+function signIns(hello) {
+  const view = hello.chrome
+    ? page(
+        step('1', 'Sign in to your apps', state.carApp ? CAR_APP : 'Do it here, not in the car.', !state.more && button('More apps', 'ghost', moreApps, { small: true })),
+        tiles(state.more ? hello.apps : hello.apps.slice(0, 6)),
+      )
+    : page(step('1', 'Get Google Chrome', 'Your apps open in it. Install it, then come back here.'), h('div', { class: 'under' }, getChrome()));
+  view.classList.add('one');
+  return view;
+}
+
+function moreApps() {
+  state.more = true;
+  render();
+  const next = document.querySelectorAll('.tile')[6];
+  next.scrollIntoView({ block: 'nearest' });
+  (next.querySelector('.btn') || next).focus();
+}
+
+function typeCode() {
+  const keep = h(
+    'div',
+    { class: 'awake-key' },
+    h('b', {}, 'Keep this PC awake'),
+    toggle('Keep this PC awake', state.awake, keepAwake),
+  );
+  if (state.linked) return [step(null, 'Your car is linked', 'Tap an app there. Leave this PC on.', keep)];
+  const code = state.code;
+  const failed = code && code.error;
+  return [
+    step(
+      '2',
+      'Type this code in your car',
+      failed || 'Open gigaplay.app there and tap PC.',
+      failed ? button('Try again', 'graphite', askCode, { icon: 'refresh' }) : codeText(code && code.code),
+    ),
+    h('div', { class: 'awake' }, h('p', {}, 'Leave this PC on and logged in. Your apps and games run here.'), keep),
+  ];
+}
+
+function keepAwake(on) {
+  state.status.awake = state.awake = on;
+  ask(on ? 'awake_on' : 'awake_off');
+  render();
 }
 
 function signIn(id) {
@@ -342,6 +458,7 @@ function signIn(id) {
 function signOut(id) {
   state.signing[id] = 'leaving';
   state.arming = null;
+  mark(id, undefined);
   send({ do: 'sign_out', app: id });
   render();
 }
@@ -409,15 +526,18 @@ function carList() {
   return h('ul', { class: 'rows' }, list.map(carRow));
 }
 
+function codeText(code) {
+  if (!code) return h('span', { class: 'code still', role: 'img', 'aria-label': 'Getting a code' });
+  return h('output', { class: 'code', 'aria-label': 'Link code ' + code.replace('-', '').split('').join(' ') }, code.split('-').map((half) => h('span', {}, half)));
+}
+
 function codeBlock(code, again) {
   if (code && code.error) return h('div', { class: 'code-error' }, note('alert', code.error), again && button('Try again', 'graphite', again, { small: true, icon: 'refresh' }));
   const ready = code && code.code;
   return h(
     'div',
     { class: 'code-row' },
-    ready
-      ? h('output', { class: 'code', 'aria-label': 'Link code ' + ready.replace('-', '').split('').join(' ') }, ready.split('-').map((half) => h('span', {}, half)))
-      : h('span', { class: 'code still', 'aria-label': 'Getting a code' }),
+    codeText(ready),
     button(state.copied ? 'Copied' : 'Copy', 'graphite', () => send({ do: 'copy', text: ready }), { icon: state.copied ? 'check' : 'copy', disabled: !ready, k: 'copy' }),
     again && round('refresh', 'New code', again, { waiting: state.code === 'waiting' }),
   );
@@ -627,11 +747,7 @@ function settings() {
     h(
       'div',
       { class: 'rows' },
-      row('Keep this PC awake', 'So your car never finds it asleep.', toggle('Keep this PC awake', s && s.awake, (on) => {
-        s.awake = on;
-        ask(on ? 'awake_on' : 'awake_off');
-        render();
-      })),
+      row('Keep this PC awake', 'So your car never finds it asleep.', toggle('Keep this PC awake', s && s.awake, keepAwake)),
       row('Install updates automatically', 'Updates install when no game is streaming.', toggle('Install updates automatically', s && s.auto_update, (on) => {
         s.auto_update = on;
         ask(on ? 'updates_on' : 'updates_off');
@@ -796,7 +912,19 @@ function renderMain(moved) {
   view.dataset.page = state.page;
   if (moved) view.classList.add('enter');
   document.getElementById('main').replaceChildren(view);
+  document.getElementById('scroll').classList.toggle('first', view.classList.contains('one'));
   ambient();
+}
+
+let twoShown = '';
+
+function renderTwo() {
+  const two = document.getElementById('two');
+  two.hidden = !(state.page === 'apps' && state.hello && firstPage());
+  const key = JSON.stringify([state.linked, state.awake, state.code]);
+  if (two.hidden || key === twoShown) return;
+  twoShown = key;
+  two.replaceChildren(...typeCode());
 }
 
 function ambient() {
@@ -815,6 +943,7 @@ function renderApp(moved) {
   const keep = document.activeElement && document.activeElement.dataset.k;
   renderShell();
   renderMain(moved);
+  renderTwo();
   if (keep) {
     const again = document.querySelector(`[data-k="${CSS.escape(keep)}"]`);
     if (again && again !== document.activeElement) again.focus();
@@ -858,7 +987,7 @@ function flowParts() {
   if (m === 'install' && f.stage === 'ready') {
     return [
       h('h1', {}, 'Gigaplay for PC'),
-      h('p', { class: 'sub' }, 'This PC’s games and apps, on your car’s screen.'),
+      h('p', { class: 'sub' }, 'Your apps and games run on this PC. Your car shows them.'),
       h(
         'ul',
         { class: 'rows features' },
@@ -882,15 +1011,15 @@ function flowParts() {
       actions(button('Cancel', 'graphite', close), button('Remove', 'danger', () => send({ do: 'start' }))),
     ];
   }
-  if (m === 'code' || (m === 'install' && f.stage === 'done')) {
+  if (m === 'code') {
     const done = f.stage === 'done';
     return [
-      h('h1', {}, m === 'install' ? 'Your PC is ready' : 'Link a car'),
+      h('h1', {}, 'Link a car'),
       h('p', { class: 'sub' }, done ? 'In the car, open gigaplay.app, tap PC, and type this code.' : 'Getting a code for your car…'),
-      codeBlock(done ? { code: f.code } : null, m === 'code' ? () => send({ do: 'code' }) : null),
+      codeBlock(done ? { code: f.code } : null, () => send({ do: 'code' })),
       h('p', { class: 'meta' }, 'It works for an hour. Your car stays linked after that.'),
       grow(),
-      actions(m === 'install' ? button('Done', 'white', () => send({ do: 'finish' })) : button('Done', 'white', close, { disabled: !done })),
+      actions(button('Done', 'white', close, { disabled: !done })),
     ];
   }
   if (f.stage === 'done') {
@@ -936,32 +1065,55 @@ window.gigaplay = {
       case 'hello':
         state.hello = m;
         break;
+      case 'chrome':
+        if (!state.hello || state.hello.chrome === m.chrome) break;
+        state.hello.chrome = m.chrome;
+        if (m.chrome && state.page === 'apps') askServices();
+        break;
       case 'window':
         state.win = { maximized: !!m.maximized, mica: !!m.mica, hover: m.hover || null, pressed: !!m.pressed };
         document.documentElement.classList.toggle('mica', !!m.mica);
         break;
       case 'status':
         if (m.offer_pin && !(state.status && state.status.offer_pin) && state.page === 'cars') askCars();
+        if (state.carApp && !m.car_app && state.page === 'apps') askServices();
+        if (m.online && state.status && !state.status.online) {
+          if (state.linked === null) askCars();
+          if (codeShows() && state.code && state.code.error) askCode();
+        }
+        if (m.service === 'silent') state.waited = true;
         state.status = m;
+        state.awake = m.awake;
+        state.carApp = !!m.car_app;
         state.playing = m.stream === 'playing';
         if (m.pin != null) state.pin = m.pin;
         if (m.playing && !state.games) askGames();
         break;
       case 'services':
         state.services = Object.fromEntries((m.services || []).map((s) => [s.id, s.state]));
-        for (const id of Object.keys(state.signing)) if (state.signing[id] !== 'waiting') delete state.signing[id];
+        state.checking = !!m.checking;
+        state.unsure = !!m.unsure;
+        for (const id of Object.keys(state.signing)) if (state.signing[id] !== 'waiting' && !state.signing[id].error) delete state.signing[id];
+        if (!m.signing) for (const id of Object.keys(state.opened)) if (state.opened[id] === 'open') mark(id, 'closed');
         break;
       case 'signed_in':
-        state.signing[m.app] = m.error ? { error: m.error } : 'open';
+        if (m.error) {
+          state.signing[m.app] = { error: m.error };
+          say(m.error);
+        } else {
+          delete state.signing[m.app];
+          mark(m.app, 'open');
+        }
         break;
       case 'cars':
-        state.cars = Array.isArray(m.cars) ? m.cars : m.error ? { error: m.error } : null;
+        heardCars(Array.isArray(m.cars) ? m.cars : m.error ? { error: m.error } : null);
         // An unlink ends the code that let the car in.
         if (state.unlinking && Array.isArray(m.cars) && !m.cars.some((car) => car.id === state.unlinking)) askCode();
         state.unlinking = null;
         break;
       case 'code':
-        state.code = m.error ? { error: m.error } : { code: m.code, at: Date.now() };
+        state.code = { code: m.code, error: m.error, at: Date.now() };
+        if (m.error && codeShows()) say(m.error);
         break;
       case 'copied':
         state.copied = m.ok;
@@ -1005,6 +1157,7 @@ window.gigaplay = {
         state.flow = m;
         break;
       case 'go':
+        state.justLinked = false;
         if (m.page) go(m.page);
         break;
     }
@@ -1036,15 +1189,28 @@ addEventListener('blur', () => document.documentElement.classList.add('away'));
 addEventListener('focus', () => {
   document.documentElement.classList.remove('away');
   if (state.mode !== 'app') return;
-  if (state.page === 'apps') askServices();
-  if (state.page === 'cars') freshCode();
+  if (state.page === 'apps') {
+    askServices();
+    send({ do: 'cars' });
+  }
+  if (codeShows()) freshCode();
+  tick();
 });
 
 function start() {
   if (!USES[state.page]) state.page = 'apps';
   render();
   send({ do: 'ready' });
-  if (state.mode === 'app') go(state.page);
+  if (state.mode !== 'app') return;
+  state.opened = kept();
+  go(state.page);
+  if (chromeOpen()) send({ do: 'services' });
+  setInterval(tick, 5000);
+  const soon = setInterval(() => (state.linked === null && !state.waited ? send({ do: 'cars' }) : clearInterval(soon)), 1000);
+  setTimeout(() => {
+    state.waited = true;
+    render();
+  }, 6000);
 }
 
 if (!window.ipc && query.has('demo')) {
