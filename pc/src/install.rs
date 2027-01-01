@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[cfg(feature = "bundle")]
@@ -56,11 +57,47 @@ pub fn relaunch_elevated(args: &[String]) -> bool {
 }
 
 pub fn as_admin(args: &[String], mode: crate::ui::Mode) -> Result<()> {
+    const DECLINED: &str = "Gigaplay needs permission to change this PC (the Windows prompt was declined).";
     if elevated() {
-        return crate::ui::run_or_plain(mode);
+        crate::ui::run_or_plain(mode)?;
+        if THEIRS_TO_OPEN.load(Ordering::SeqCst) {
+            std::process::exit(OPEN_IT);
+        }
+        return Ok(());
     }
-    ensure!(relaunch_elevated(args), "Gigaplay needs permission to change this PC (the Windows prompt was declined).");
+    if mode != crate::ui::Mode::Install {
+        ensure!(relaunch_elevated(args), DECLINED);
+        return Ok(());
+    }
+    let params = format!("\"install\" \"{ASKED_BY}{}\"", account());
+    let ended = win::shell_execute_wait("runas", std::env::current_exe()?, &params).ok().context(DECLINED)?;
+    if ended == OPEN_IT {
+        open_app();
+    }
     Ok(())
+}
+
+/// Somebody who isn't an administrator lets Setup through with another account's password, and it runs as that account.
+/// The program must not open as it: their sign-ins would land in the other account's Chrome, and the car opens theirs.
+const ASKED_BY: &str = "--asked-by=";
+const OPEN_IT: i32 = 10;
+static THEIRS_TO_OPEN: AtomicBool = AtomicBool::new(false);
+
+fn account() -> String {
+    std::env::var("LOCALAPPDATA").unwrap_or_default()
+}
+
+fn asked_by_another(args: &[String], account: &str) -> bool {
+    args.iter().find_map(|arg| arg.strip_prefix(ASKED_BY)).is_some_and(|theirs| !theirs.is_empty() && !theirs.eq_ignore_ascii_case(account))
+}
+
+pub fn open_after_setup() {
+    if asked_by_another(&std::env::args().collect::<Vec<_>>(), &account()) {
+        info!("Setup runs as another account: the one that asked for it opens the program");
+        THEIRS_TO_OPEN.store(true, Ordering::SeqCst);
+    } else {
+        crate::tray::hand_over(open_app);
+    }
 }
 
 pub fn setup_dir() -> PathBuf {
@@ -193,7 +230,7 @@ fn register(dir: &Path, exe: &Path) -> Result<()> {
 }
 
 /// Through Explorer: anything started from here runs as administrator.
-pub fn open_app() {
+fn open_app() {
     let _ = Command::new("explorer.exe").arg(win::start_menu().join(SHORTCUT)).spawn();
 }
 
@@ -226,7 +263,7 @@ fn shortcut(exe: &Path, lnk: &Path) -> Result<()> {
 }
 
 #[cfg(feature = "bundle")]
-pub fn run(progress: &Progress) -> Result<Option<String>> {
+pub fn run(progress: &Progress) -> Result<()> {
     info!(version = crate::VERSION, "installing");
     state::take_over()?;
     progress.steps(&["Controller driver", "Streaming engine", "Gigaplay for PC", "Getting this PC ready"]);
@@ -260,10 +297,10 @@ pub fn run(progress: &Progress) -> Result<Option<String>> {
         let text = String::from_utf8_lossy(&out.stderr).trim().to_string();
         bail!(if text.is_empty() { "Setup didn't finish.".to_string() } else { text });
     }
-    let code = crate::local::link_code()?;
+    crate::local::wait_connected(std::time::Duration::from_secs(10));
     progress.done(3);
     info!("installed");
-    Ok(Some(code))
+    Ok(())
 }
 
 fn remove_folder(dir: &Path) {
@@ -335,6 +372,16 @@ pub fn uninstall(progress: &Progress) -> Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn who_asked_for_setup_opens_the_program() {
+        let args = |who: &str| vec!["install".to_string(), format!("{ASKED_BY}{who}")];
+        let (kid, parent) = (r"C:\Users\Kid\AppData\Local", r"C:\Users\Parent\AppData\Local");
+        assert!(asked_by_another(&args(kid), parent));
+        assert!(!asked_by_another(&args(&parent.to_lowercase()), parent));
+        assert!(!asked_by_another(&args(""), parent), "not known: as before");
+        assert!(!asked_by_another(&["install".to_string()], parent), "run as administrator from the start");
+    }
 
     #[test]
     fn removing_a_folder_takes_its_contents_but_not_what_links_point_at() {

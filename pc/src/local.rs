@@ -468,9 +468,25 @@ pub fn link_code() -> Result<String> {
     }
 }
 
+/// For Setup, so that the program opens on its code and not on a service still starting.
+#[cfg(any(feature = "bundle", test))]
+pub fn wait_connected(within: Duration) {
+    let until = Instant::now() + within;
+    while !ask(Ask::Status).is_ok_and(|status| status.online) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_goes_on_without_the_service() {
+        let started = Instant::now();
+        wait_connected(Duration::from_millis(600));
+        assert!((Duration::from_millis(600)..Duration::from_secs(5)).contains(&started.elapsed()));
+    }
 
     #[test]
     fn without_the_service_the_window_says_it_isnt_running() {

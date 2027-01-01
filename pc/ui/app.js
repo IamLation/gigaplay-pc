@@ -2,6 +2,7 @@
 
 const query = new URLSearchParams(location.search);
 const OPENED = 'opened';
+const LINKED = 'linked';
 const MINUTE = 60e3;
 
 function kept() {
@@ -214,10 +215,13 @@ const codeShows = () => state.page === 'cars' || (state.page === 'apps' && state
 function heardCars(list) {
   state.cars = list;
   if (!Array.isArray(list)) {
-    if (!list) state.waited = true;
+    // The server didn't answer. A PC that had a car keeps its Apps page.
+    if (!list || localStorage.getItem(LINKED)) state.waited = true;
     return;
   }
   const linked = list.length > 0;
+  if (linked) localStorage.setItem(LINKED, '1');
+  else localStorage.removeItem(LINKED);
   const before = state.linked;
   if (linked && before === false) {
     state.justLinked = true;
@@ -346,13 +350,14 @@ function pinOffer() {
 function appTile(app) {
   const { id, name } = app;
   const chrome = state.hello.chrome;
-  const known = (state.services && state.services[id]) || 'unknown';
+  const known = state.services ? state.services[id] || 'unknown' : 'checking';
   const doing = state.signing[id];
   const was = state.opened[id];
   const open = was === 'open';
   const armed = state.arming === 'out:' + id;
   const o = { small: true, k: 'key-' + id };
-  const canSignIn = chrome && !state.carApp && !open && known !== 'in' && !doing;
+  const canOpen = chrome && !state.carApp && !open && typeof doing !== 'string';
+  const again = known === 'in' ? { 'aria-label': `Open ${name} in Chrome`, 'data-k': 'open-' + id } : { tabindex: '-1', 'aria-hidden': 'true' };
   let key = null;
   let line = null;
   if (doing === 'leaving') key = button('Sign out', 'red', null, { ...o, waiting: true });
@@ -361,8 +366,9 @@ function appTile(app) {
     line = h('p', { class: 'meta signed' }, icon('check'), 'Signed in');
     key = armed
       ? button('Yes, sign out', 'danger', () => signOut(id), { ...o, label: `Sign out of ${name} on this PC` })
-      : button('Sign out', 'red', () => arm('out:' + id), { ...o, disabled: !chrome || state.carApp || chromeOpen(), label: `Sign out of ${name}` });
-  } else {
+      : button('Sign out', 'red', () => arm('out:' + id), { ...o, disabled: !canOpen || chromeOpen(), label: `Sign out of ${name}` });
+  } else if (known === 'checking' && was) line = h('p', { class: 'meta' }, 'Checking…');
+  else {
     key = button('Sign in', 'graphite', () => signIn(id), { ...o, disabled: !chrome || state.carApp, waiting: doing === 'waiting', label: `Sign in to ${name}` });
     if (was && known === 'hidden') line = h('p', { class: 'meta' }, 'Signed in? It’s kept for your car.');
     else if (was && state.checking) line = h('p', { class: 'meta' }, 'Checking…');
@@ -373,7 +379,7 @@ function appTile(app) {
   return h(
     'div',
     { class: 'tile' },
-    h('button', { class: 'well', type: 'button', tabindex: '-1', 'aria-hidden': 'true', onclick: () => signIn(id), disabled: !canSignIn }, logo(id)),
+    h('button', { class: 'well', type: 'button', onclick: () => signIn(id), disabled: !canOpen, ...again }, logo(id)),
     h('div', { class: 'tile-foot' }, h('b', { title: name }, name), key),
     line,
   );
@@ -1093,8 +1099,10 @@ window.gigaplay = {
         state.services = Object.fromEntries((m.services || []).map((s) => [s.id, s.state]));
         state.checking = !!m.checking;
         state.unsure = !!m.unsure;
-        for (const id of Object.keys(state.signing)) if (state.signing[id] !== 'waiting' && !state.signing[id].error) delete state.signing[id];
+        for (const id of Object.keys(state.signing)) if (state.signing[id] === 'leaving' && state.services[id] !== 'checking') delete state.signing[id];
         if (!m.signing) for (const id of Object.keys(state.opened)) if (state.opened[id] === 'open') mark(id, 'closed');
+        // The next window's first check says "Checking…" under these.
+        for (const id of Object.keys(state.services)) if (state.services[id] === 'in' && !/^(in|open)$/.test(state.opened[id])) mark(id, 'in');
         break;
       case 'signed_in':
         if (m.error) {

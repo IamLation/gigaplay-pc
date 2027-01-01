@@ -12,7 +12,7 @@
   const signedIn = Object.assign({}, hidden, none ? {} : { youtubetv: 'in', spotify: 'in' });
   const mixed = Object.assign({}, hidden, { youtubetv: 'out', hulu: 'out', primevideo: 'in', peacock: 'in' });
   const services = Object.fromEntries(
-    ids.map((id) => [id, scene === 'checking' ? 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
+    ids.map((id) => [id, scene === 'checking' ? hidden[id] || 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
   );
   const ago = (days) => {
     const d = new Date(Date.now() - days * 864e5);
@@ -28,7 +28,7 @@
   let chrome = !/nochrome/.test(scene);
   let signing = false;
   const mark = (marks) => localStorage.setItem('opened', JSON.stringify(marks));
-  if (!q.has('keep')) mark(scene === 'mixed' ? { netflix: 'closed', hulu: 'closed', disneyplus: 'closed' } : {});
+  if (!q.has('keep')) mark(scene === 'mixed' ? { netflix: 'closed', hulu: 'closed', disneyplus: 'closed' } : scene === 'checking' ? { youtubetv: 'in', spotify: 'in' } : {});
   const win = { kind: 'window', maximized: scene === 'maximized', mica: q.get('mica') === '1', hover: scene === 'maxhover' ? 'max' : null, pressed: false };
   const rows = [
     { name: 'Gigaplay’s server', value: 'Connected', tone: 'good' },
@@ -114,7 +114,7 @@
       error: 'Windows is still installing something else (Windows Update, or another program’s setup) and only does one installation at a time, so Sunshine couldn’t install. Let that finish, then run Gigaplay Setup again.',
     },
   };
-  const sendServices = () => reply({ kind: 'services', signing, checking: false, unsure: false, services: ids.map((id) => ({ id, state: services[id] })) }, 120);
+  const sendServices = () => reply({ kind: 'services', signing, checking: scene === 'checking', unsure: false, services: ids.map((id) => ({ id, state: services[id] })) }, 120);
   const sendCars = () => {
     if (scene === 'oldserver') reply({ kind: 'cars', cars: null }, 120);
     else if (scene === 'carsoffline') reply({ kind: 'cars', cars: null, error: 'This PC can’t reach Gigaplay right now. Check its internet and try again.' }, 120);
@@ -158,7 +158,7 @@
           }
           break;
         case 'services':
-          if (scene !== 'checking') sendServices();
+          sendServices();
           break;
         case 'sign_in':
           signing = true;
@@ -168,8 +168,12 @@
           reply({ kind: 'chrome', chrome });
           break;
         case 'sign_out':
-          services[m.app] = 'out';
-          setTimeout(sendServices, 500);
+          services[m.app] = 'checking';
+          sendServices();
+          setTimeout(() => {
+            services[m.app] = hidden[m.app] || 'out';
+            sendServices();
+          }, 1500);
           break;
         case 'cars':
           sendCars();

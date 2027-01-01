@@ -172,7 +172,7 @@ type Job = fn(&Progress) -> Result<Option<String>>;
 fn install_job(progress: &Progress) -> Result<Option<String>> {
     #[cfg(feature = "bundle")]
     {
-        crate::install::run(progress)
+        crate::install::run(progress).map(|()| None)
     }
     #[cfg(not(feature = "bundle"))]
     {
@@ -213,7 +213,7 @@ fn start_job(mode: Mode, progress: &Progress) {
         let result = job_of(mode)(&progress);
         window::set_closable(true);
         if mode == Mode::Install && result.is_ok() {
-            crate::tray::hand_over(crate::install::open_app);
+            crate::install::open_after_setup();
             return window::close();
         }
         progress.update(|s| match result {
@@ -243,7 +243,8 @@ pub fn run_or_plain(mode: Mode) -> Result<()> {
                     crate::loader::DOWNLOAD
                 ),
             );
-            let code = install_job(&progress)?.unwrap_or_default();
+            install_job(&progress)?;
+            let code = local::link_code()?;
             message("Gigaplay for PC", &plain_code(&code));
         }
         Mode::Code | Mode::App => {

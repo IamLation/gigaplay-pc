@@ -2,7 +2,7 @@ use std::{
     ffi::OsStr,
     os::windows::{
         ffi::OsStrExt,
-        io::{AsRawHandle, OwnedHandle},
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
     },
     path::{Path, PathBuf},
@@ -89,6 +89,32 @@ pub fn shell_execute(verb: &str, file: impl AsRef<OsStr>, params: &str, show: SH
     let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), target.as_ptr(), params.as_ptr(), std::ptr::null(), show) } as isize;
     ensure!(result > 32, "Windows couldn't open {} ({result})", file.as_ref().to_string_lossy());
     Ok(())
+}
+
+/// The exit code of what it started.
+pub fn shell_execute_wait(verb: &str, file: impl AsRef<OsStr>, params: &str) -> Result<i32> {
+    use windows_sys::Win32::{
+        System::Threading::GetExitCodeProcess,
+        UI::{
+            Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    let (verb, target, params) = (wide(verb), wide(&file), wide(params));
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = target.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_SHOWNORMAL;
+    let started = unsafe { ShellExecuteExW(&mut info) } != 0 && !info.hProcess.is_null();
+    ensure!(started, "Windows couldn't open {} ({})", file.as_ref().to_string_lossy(), std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess) };
+    wait_for(&process);
+    let mut code = 0;
+    ensure!(unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } != 0, "no exit code");
+    Ok(code as i32)
 }
 
 /// # Safety
@@ -351,6 +377,11 @@ pub fn window_title(window: HWND) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hears_how_what_it_started_ended() {
+        assert_eq!(shell_execute_wait("open", system_dir().join("cmd.exe"), "/c exit 10").unwrap(), 10);
+    }
 
     #[test]
     fn known_folders_are_found() {
