@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::devtools::Devtools;
 
-/// No `markers` where visitors get the same cookies (Netflix) or no cookie tells (Disney+). Prime Video's are Amazon's:
+/// No `markers` where visitors get the same cookies (Netflix, Tubi) or no cookie tells for sure (Disney+, ESPN). Prime Video's are Amazon's:
 /// without them, somebody may still be signed in at primevideo.com.
 pub struct Service {
     pub id: &'static str,
@@ -18,7 +18,7 @@ pub struct Service {
     pub markers: &'static [&'static str],
 }
 
-pub const SERVICES: [Service; 12] = [
+pub const SERVICES: [Service; 22] = [
     Service { id: "netflix", domains: &["netflix.com"], markers: &[] },
     Service { id: "youtubetv", domains: &["youtube.com", "google.com"], markers: &["LOGIN_INFO"] },
     Service { id: "hulu", domains: &["hulu.com"], markers: &["_hulu_session"] },
@@ -31,6 +31,16 @@ pub const SERVICES: [Service; 12] = [
     Service { id: "appletv", domains: &["apple.com"], markers: &["media-user-token"] },
     Service { id: "twitch", domains: &["twitch.tv"], markers: &["auth-token"] },
     Service { id: "spotify", domains: &["spotify.com"], markers: &["sp_dc"] },
+    Service { id: "tubi", domains: &["tubitv.com"], markers: &[] },
+    Service { id: "plutotv", domains: &["pluto.tv"], markers: &[] },
+    Service { id: "espn", domains: &["espn.com"], markers: &[] },
+    Service { id: "sling", domains: &["sling.com"], markers: &[] },
+    Service { id: "fubo", domains: &["fubo.tv"], markers: &[] },
+    Service { id: "instagram", domains: &["instagram.com"], markers: &["sessionid"] },
+    Service { id: "tiktok", domains: &["tiktok.com"], markers: &["sessionid"] },
+    Service { id: "x", domains: &["x.com", "twitter.com"], markers: &["auth_token"] },
+    Service { id: "reddit", domains: &["reddit.com"], markers: &["reddit_session"] },
+    Service { id: "facebook", domains: &["facebook.com"], markers: &["c_user"] },
 ];
 
 const AGAIN: Duration = Duration::from_secs(30);
@@ -301,6 +311,25 @@ mod tests {
     }
 
     #[test]
+    fn a_visitor_is_never_signed_in_to_the_social_apps() {
+        let of = |id: &str, name: &str, domain: &str| state(SERVICES.iter().find(|s| s.id == id).unwrap(), &[cookie(name, domain, NOW + 3600.0)], NOW);
+        for (id, domain, mine, visitors) in [
+            ("instagram", ".instagram.com", "sessionid", ["csrftoken", "mid", "datr"]),
+            ("tiktok", ".tiktok.com", "sessionid", ["ttwid", "msToken", "tt_csrf_token"]),
+            ("x", ".x.com", "auth_token", ["guest_id", "personalization_id", "guest_id_ads"]),
+            ("reddit", ".reddit.com", "reddit_session", ["edgebucket", "loid", "token_v2"]),
+            ("facebook", ".facebook.com", "c_user", ["datr", "sb", "fr"]),
+        ] {
+            assert_eq!(of(id, mine, domain), State::In, "{id}");
+            for name in visitors {
+                assert_eq!(of(id, name, domain), State::Out, "{id}: {name}");
+            }
+        }
+        assert_eq!(of("x", "auth_token", ".netflix.com"), State::Out, "a name that ends in x.com is another site's");
+        assert_eq!(of("tubi", "at", ".tubitv.com"), State::Hidden, "visitors have its token too");
+    }
+
+    #[test]
     fn the_table_is_the_cars_catalog() {
         let ids: Vec<&str> = SERVICES.iter().map(|s| s.id).collect();
         let catalog: Vec<&str> = crate::bridge::CATALOG.iter().map(|(id, ..)| *id).collect();
@@ -365,7 +394,11 @@ mod tests {
         let hidden = |said: &Value| -> Vec<String> {
             said["services"].as_array().unwrap().iter().filter(|s| s["state"] == "hidden").map(|s| s["id"].as_str().unwrap().to_string()).collect()
         };
-        assert_eq!(hidden(&said), ["netflix", "disneyplus", "hbomax", "paramountplus"], "nothing to check, so never checking");
+        assert_eq!(
+            hidden(&said),
+            ["netflix", "disneyplus", "hbomax", "paramountplus", "tubi", "plutotv", "espn", "sling", "fubo"],
+            "nothing to check, so never checking"
+        );
         let idle = Known { working: false, leaving: Vec::new(), ..known };
         assert_eq!(message(&idle, false)["services"][1]["state"], "unknown", "no check has answered");
         assert_eq!(message(&idle, false)["services"][10]["state"], "in", "a failed check leaves the last known");

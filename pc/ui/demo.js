@@ -5,11 +5,11 @@
   const scene = q.get('demo');
   const mode = q.get('mode') || 'app';
   const reply = (m, ms = 30) => setTimeout(() => window.gigaplay.receive(m), ms);
-  const names = ['Netflix', 'YouTube TV', 'Hulu', 'Disney+', 'HBO Max', 'Prime Video', 'Peacock', 'Paramount+', 'Crunchyroll', 'Apple TV', 'Twitch', 'Spotify'];
-  const ids = ['netflix', 'youtubetv', 'hulu', 'disneyplus', 'hbomax', 'primevideo', 'peacock', 'paramountplus', 'crunchyroll', 'appletv', 'twitch', 'spotify'];
-  const hidden = { netflix: 'hidden', disneyplus: 'hidden', hbomax: 'hidden', paramountplus: 'hidden', primevideo: 'hidden' };
+  const names = ['Netflix', 'YouTube TV', 'Hulu', 'Disney+', 'HBO Max', 'Prime Video', 'Peacock', 'Paramount+', 'Crunchyroll', 'Apple TV', 'Twitch', 'Spotify', 'Tubi', 'Pluto TV', 'ESPN', 'Sling TV', 'Fubo', 'Instagram', 'TikTok', 'X', 'Reddit', 'Facebook'];
+  const ids = ['netflix', 'youtubetv', 'hulu', 'disneyplus', 'hbomax', 'primevideo', 'peacock', 'paramountplus', 'crunchyroll', 'appletv', 'twitch', 'spotify', 'tubi', 'plutotv', 'espn', 'sling', 'fubo', 'instagram', 'tiktok', 'x', 'reddit', 'facebook'];
+  const hidden = { netflix: 'hidden', disneyplus: 'hidden', hbomax: 'hidden', paramountplus: 'hidden', primevideo: 'hidden', tubi: 'hidden', plutotv: 'hidden', espn: 'hidden', sling: 'hidden', fubo: 'hidden' };
   const none = /^(nocars|nochrome|nocode|nocars-off)$/.test(scene);
-  const signedIn = Object.assign({}, hidden, none ? {} : { youtubetv: 'in', spotify: 'in' });
+  const signedIn = Object.assign({}, hidden, none ? {} : { youtubetv: 'in', spotify: 'in', instagram: 'in' });
   const mixed = Object.assign({}, hidden, { youtubetv: 'out', hulu: 'out', primevideo: 'in', peacock: 'in' });
   const services = Object.fromEntries(
     ids.map((id) => [id, scene === 'checking' ? hidden[id] || 'checking' : scene === 'mixed' ? mixed[id] || 'out' : signedIn[id] || 'out']),
@@ -142,7 +142,7 @@
             mode,
             version: '0.2.48',
             pc: 'DESKTOP-7Q2L',
-            apps: ids.map((id, i) => ({ id, name: names[i] })),
+            apps: ids.map((id, i) => ({ id, name: names[i], more: i >= 12 })),
             chrome,
             start_with_windows: true,
             logs: 'C:\\Program Files\\Gigaplay\\logs',

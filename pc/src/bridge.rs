@@ -6,8 +6,8 @@ use crate::{
     local::{Ask, Stream},
 };
 
-/// The ids and their order are the car's.
-pub const CATALOG: [(&str, &str, &str); 12] = [
+/// The ids and their order are the car's. From `MORE` on they are its More apps.
+pub const CATALOG: [(&str, &str, &str); 22] = [
     ("netflix", "Netflix", "https://www.netflix.com/browse"),
     ("youtubetv", "YouTube TV", "https://tv.youtube.com/"),
     ("hulu", "Hulu", "https://www.hulu.com/"),
@@ -20,12 +20,27 @@ pub const CATALOG: [(&str, &str, &str); 12] = [
     ("appletv", "Apple TV", "https://tv.apple.com/"),
     ("twitch", "Twitch", "https://www.twitch.tv/"),
     ("spotify", "Spotify", "https://open.spotify.com/"),
+    ("tubi", "Tubi", "https://tubitv.com/"),
+    ("plutotv", "Pluto TV", "https://pluto.tv/"),
+    ("espn", "ESPN", "https://www.espn.com/watch/"),
+    ("sling", "Sling TV", "https://watch.sling.com/"),
+    ("fubo", "Fubo", "https://www.fubo.tv/"),
+    ("instagram", "Instagram", "https://www.instagram.com/"),
+    ("tiktok", "TikTok", "https://www.tiktok.com/"),
+    ("x", "X", "https://x.com/"),
+    ("reddit", "Reddit", "https://www.reddit.com/"),
+    ("facebook", "Facebook", "https://www.facebook.com/"),
 ];
+const MORE: usize = 12;
 
 const MOVED: [(&str, &str); 1] = [("primevideo", "https://www.amazon.com/gp/video/storefront")];
 
 pub fn site(id: &str) -> Option<&'static str> {
     CATALOG.iter().find(|(each, ..)| *each == id).map(|(.., url)| *url)
+}
+
+pub fn apps() -> Vec<Value> {
+    CATALOG.iter().enumerate().map(|(i, (id, name, _))| json!({ "id": id, "name": name, "more": i >= MORE })).collect()
 }
 
 pub fn app_of(url: &str) -> &'static str {
@@ -342,8 +357,34 @@ mod tests {
         let ids: Vec<&str> = CATALOG.iter().map(|(id, ..)| *id).collect();
         assert_eq!(
             ids,
-            ["netflix", "youtubetv", "hulu", "disneyplus", "hbomax", "primevideo", "peacock", "paramountplus", "crunchyroll", "appletv", "twitch", "spotify"]
+            [
+                "netflix",
+                "youtubetv",
+                "hulu",
+                "disneyplus",
+                "hbomax",
+                "primevideo",
+                "peacock",
+                "paramountplus",
+                "crunchyroll",
+                "appletv",
+                "twitch",
+                "spotify",
+                "tubi",
+                "plutotv",
+                "espn",
+                "sling",
+                "fubo",
+                "instagram",
+                "tiktok",
+                "x",
+                "reddit",
+                "facebook"
+            ]
         );
+        let apps = apps();
+        assert_eq!(apps[11], json!({ "id": "spotify", "name": "Spotify", "more": false }));
+        assert_eq!(apps[12], json!({ "id": "tubi", "name": "Tubi", "more": true }));
         assert!(CATALOG.iter().all(|(.., url)| url.starts_with("https://") && !url.contains(' ')));
         assert_eq!(site("peacock"), Some("https://www.peacocktv.com/"));
         assert_eq!(site("https://evil.example/"), None);
@@ -360,6 +401,11 @@ mod tests {
             ("https://www.amazon.com/gp/video/storefront", "primevideo"),
             ("https://tv.youtube.com/", "youtubetv"),
             ("https://play.hbomax.com/", "hbomax"),
+            ("https://x.com/", "x"),
+            ("https://www.espn.com/watch/", "espn"),
+            ("https://pluto.tv/live-tv", "plutotv"),
+            ("https://netflix.com.x.com.evil.example/", "other"),
+            ("https://evilx.com/", "other"),
             ("https://www.youtube.com/", "other"),
             ("https://evilnetflix.com/", "other"),
             ("https://www.netflix.com.evil.example/", "other"),

@@ -324,14 +324,13 @@ fn run_window(code: bool) -> Result<()> {
 }
 
 fn hello(mode: Mode, page: &str) -> Value {
-    let apps: Vec<Value> = bridge::CATALOG.iter().map(|(id, name, _)| json!({ "id": id, "name": name })).collect();
     json!({
         "kind": "hello",
         "mode": mode.name(),
         "page": page,
         "version": crate::VERSION,
         "pc": crate::state::host_name(),
-        "apps": apps,
+        "apps": bridge::apps(),
         "chrome": mode == Mode::App && crate::chrome::installed(),
         "start_with_windows": mode == Mode::App && crate::app::starts_with_windows(),
         "logs": crate::install::logs_dir().display().to_string(),

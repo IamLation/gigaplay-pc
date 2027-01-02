@@ -940,9 +940,17 @@ Crunchyroll's logo, shown only as the way to Crunchyroll. From "Crunchyroll 2024
 
 Disney+'s logo, shown only as the way to Disney+. From "Disney+ logo.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Disney+_logo.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: white (its on-dark version). Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
 
+ESPN's logo, shown only as the way to ESPN. From "ESPN wordmark.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:ESPN_wordmark.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its red, #E52534. Reduced here to plain shapes, its box cropped to the ink.
+
+Facebook's logo, shown only as the way to Facebook. From "2023 Facebook icon.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:2023_Facebook_icon.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its blue, #0866FF, the f white. Reduced here to plain shapes, its box cropped to the ink.
+
+Fubo's logo, shown only as the way to Fubo. From "Fubo 2023.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Fubo_2023.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its own orange, #FF3A0B to #E3001B. Reduced here to plain shapes, its box cropped to the ink.
+
 HBO Max's logo, shown only as the way to HBO Max. From "HBO Max May 2025 (Horizontal).svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:HBO_Max_May_2025_(Horizontal).svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: white (black in the file: its on-dark version). Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
 
 Hulu's logo, shown only as the way to Hulu. From Simple Icons 10.4.0, icons/hulu.svg (https://simpleicons.org; the last release that carries it): CC0 1.0 (Simple Icons); a trademark of its owner. Colours: its green, #1CE783. Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
+
+Instagram's logo, shown only as the way to Instagram. From "Instagram logo 2022.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Instagram_logo_2022.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its own gradients, the camera white. Reduced here to plain shapes, its box cropped to the ink.
 
 Netflix's logo, shown only as the way to Netflix. From "Netflix 2015 logo.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Netflix_2015_logo.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its own red, #E50914. Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
 
@@ -950,11 +958,23 @@ Paramount+'s logo, shown only as the way to Paramount+. From "Paramount+ logo.sv
 
 Peacock's logo, shown only as the way to Peacock. From "NBCUniversal Peacock Logo (2026).svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:NBCUniversal_Peacock_Logo_(2026).svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its dots' gradient, the lettering white (black in the file: its on-dark version). Reduced here to plain shapes, its box cropped to the ink.
 
+Pluto TV's logo, shown only as the way to Pluto TV. From "Pluto TV logo 2024.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Pluto_TV_logo_2024.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its yellow, #FFF200. Reduced here to plain shapes, its box cropped to the ink.
+
 Prime Video's logo, shown only as the way to Prime Video. From Simple Icons 14.15.0, icons/primevideo.svg (https://simpleicons.org; the last release that carries it): CC0 1.0 (Simple Icons); a trademark of its owner. Colours: Prime Video blue, #00A8E1. Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
+
+Reddit's logo, shown only as the way to Reddit. From "Reddit wordmark.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Reddit_wordmark.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its orange, #FF4500. Reduced here to plain shapes, its box cropped to the ink.
+
+Sling TV's logo, shown only as the way to Sling TV. From "Sling TV logo.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Sling_TV_logo.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: white, as on Sling’s own dark pages (blue and orange in the file). Reduced here to plain shapes, its ™ left out, its box cropped to the ink.
 
 Spotify's logo, shown only as the way to Spotify. From "Spotify logo with text.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Spotify_logo_with_text.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its green, #1ED760. Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
 
+TikTok's logo, shown only as the way to TikTok. From "TikTok logo.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:TikTok_logo.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its red and cyan, the rest white (black in the file: its on-dark version). Reduced here to plain shapes, its box cropped to the ink.
+
+Tubi's logo, shown only as the way to Tubi. From "Tubi logo 2024.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Tubi_logo_2024.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its yellow, #FFFF13. Reduced here to plain shapes, its box cropped to the ink.
+
 Twitch's logo, shown only as the way to Twitch. From "Twitch logo 2019.svg" (from Twitch's brand assets), Wikimedia Commons, https://commons.wikimedia.org/wiki/File:Twitch_logo_2019.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its own: white lettering, the purple glitch #9146FF. Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
+
+X's logo, shown only as the way to X. From "X logo 2023 (white).svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:X_logo_2023_(white).svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: white. Reduced here to plain shapes, its box cropped to the ink.
 
 YouTube TV's logo, shown only as the way to YouTube TV. From "YouTube TV logo 2024.svg", Wikimedia Commons, https://commons.wikimedia.org/wiki/File:YouTube_TV_logo_2024.svg: public domain (PD-textlogo, too simple for copyright); a trademark of its owner. Colours: its red, the lettering white (on dark). Reduced to plain shapes, its box cropped to the ink, by TesFlix (https://github.com/TesFlix/tesflix, public/icons.js LOGOS), used with its author's permission.
 

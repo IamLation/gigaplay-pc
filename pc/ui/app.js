@@ -91,6 +91,16 @@ const LOGOS = {
   appletv: [1.27, 2.043],
   twitch: [1.13, 3],
   spotify: [1.58, 3.334],
+  tubi: [1.15, 3.419],
+  plutotv: [2.2, 1.343],
+  espn: [1.05, 4.05],
+  sling: [1.8, 1.849],
+  fubo: [1.45, 2.476],
+  instagram: [1.9, 1],
+  tiktok: [1.45, 3.432],
+  x: [1.5, 1.107],
+  reddit: [1.25, 3.453],
+  facebook: [1.9, 1],
 };
 
 const PAGES = [
@@ -399,7 +409,8 @@ function apps() {
   return page(
     head('Apps', state.carApp ? CAR_APP : 'Sign in here, not in the car. Your car then opens them signed in.'),
     !hello.chrome && h('div', { class: 'banner' }, icon('alert'), h('p', {}, 'Apps open in Google Chrome, which isn’t on this PC yet.'), getChrome({ small: true })),
-    tiles(hello.apps),
+    tiles(hello.apps.filter((app) => !app.more)),
+    section('More apps', null, tiles(hello.apps.filter((app) => app.more))),
   );
 }
 

@@ -11,7 +11,7 @@
     ['.PlayerMetadata__titleText', '.PlayerMetadata__subTitle'],
   ];
   const TYPED = ['text', 'search', 'email', 'url', 'tel', 'number', 'password'];
-  const BRANDS = /^(netflix|prime video|amazon|amazon\.com|peacock|hulu|disney\+|max|hbo max|paramount\+|youtube( tv)?|twitch|crunchyroll|apple tv\+?)$/i;
+  const BRANDS = /^(netflix|prime video|amazon|amazon\.com|peacock|hulu|disney\+|max|hbo max|paramount\+|youtube( tv)?|twitch|crunchyroll|apple tv\+?|tubi|pluto tv|(watch )?espn|sling( tv)?|fubo)$/i;
   const CLOSE = /^(back|go back|close|exit|close player|exit player|back to browse|back to browsing)$/i;
   const html = document.documentElement;
   const clip = (s) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, 120);

@@ -73,6 +73,16 @@ static ASSETS: &[Asset] = assets! {
     "marks/appletv.svg" => "image/svg+xml",
     "marks/twitch.svg" => "image/svg+xml",
     "marks/spotify.svg" => "image/svg+xml",
+    "marks/tubi.svg" => "image/svg+xml",
+    "marks/plutotv.svg" => "image/svg+xml",
+    "marks/espn.svg" => "image/svg+xml",
+    "marks/sling.svg" => "image/svg+xml",
+    "marks/fubo.svg" => "image/svg+xml",
+    "marks/instagram.svg" => "image/svg+xml",
+    "marks/tiktok.svg" => "image/svg+xml",
+    "marks/x.svg" => "image/svg+xml",
+    "marks/reddit.svg" => "image/svg+xml",
+    "marks/facebook.svg" => "image/svg+xml",
 };
 
 fn asset(path: &str) -> Option<&'static Asset> {
